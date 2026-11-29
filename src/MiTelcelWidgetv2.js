@@ -3,10 +3,10 @@
 // icon-color: light-green; icon-glyph: signal;
 
 /**
- * MiTelcelWidgetv2 2.2.1 — autónomo para Scriptable, sin dependencias.
+ * MiTelcelWidgetv2 2.3.0 — autónomo para Scriptable, sin dependencias.
  * Credenciales solo en Keychain. Nunca registra respuestas, teléfonos o tokens.
  * Un login por consulta; sin fallback automático entre métodos de acceso.
- * Si falla el acceso, se pausa hasta revisión manual (también tras reiniciar).
+ * Consulta automática cada 3 h; solo los fallos que requieren revisión pausan el acceso.
  */
 const CONFIG = {
   refreshMinutes: 180, // Cada 3 horas, reutilizando las credenciales del Keychain.
@@ -37,6 +37,7 @@ const COLORS = {
 };
 const minutes = n => n * 60000;
 const refreshInterval = () => minutes(Math.max(15, Number(CONFIG.refreshMinutes) || 180));
+const retryInterval = () => Math.max(refreshInterval(), minutes(Number(CONFIG.retryMinutes) || 180));
 const cooldownInterval = () => minutes(Math.max(30, Number(CONFIG.cooldownMinutes) || 30));
 
 class TelcelError extends Error {
@@ -89,12 +90,22 @@ function loadState(now = new Date()) {
     if (s === null) return { version: 2, configured: false, paused: false, nextAllowedAt: 0 };
     if (s.version !== 2 || typeof s.configured !== "boolean" || typeof s.paused !== "boolean"
       || !Number.isFinite(s.nextAllowedAt) || s.nextAllowedAt < 0) throw new Error();
-    // Migrar también el plazo de una versión anterior sin borrar sus credenciales.
-    if (!s.paused && s.configured && Number.isFinite(s.lastSuccessAt)) {
-      const afterSuccess = (s.lastAttemptAt || 0) <= s.lastSuccessAt;
+    // Las versiones anteriores dejaban una pausa permanente si iOS interrumpía
+    // la ejecución o si fallaba el cierre. Recuperar solo esos casos conocidos.
+    if (s.configured && s.paused && !s.pauseReason && Number.isFinite(s.lastAttemptAt)
+      && (s.message?.startsWith("La consulta anterior no terminó.")
+        || s.message?.startsWith("No se confirmó el cierre SSO."))) {
+      s.paused = false;
+      s.retryPending = true;
+      s.message = "La consulta anterior quedó pendiente. Se reintentará automáticamente con las credenciales guardadas.";
+    }
+    // Anclar el plazo al intento real: leer caché nunca desplaza otras tres horas
+    // la consulta. Funciona también si se interrumpió el primer intento.
+    if (!s.paused && s.configured) {
+      const afterSuccess = !s.retryPending && Number.isFinite(s.lastSuccessAt)
+        && (s.lastAttemptAt || 0) <= s.lastSuccessAt;
       const anchor = afterSuccess ? s.lastSuccessAt : s.lastAttemptAt;
-      const interval = afterSuccess ? refreshInterval() : Math.max(refreshInterval(), minutes(CONFIG.retryMinutes));
-      s.nextAllowedAt = anchor + interval;
+      if (Number.isFinite(anchor)) s.nextAllowedAt = anchor + (afterSuccess ? refreshInterval() : retryInterval());
     }
     return s;
   } catch (_) {
@@ -376,7 +387,7 @@ async function revokeSSO(token) {
   }, `token=${encodeURIComponent(token)}&token_type=revoke`, "Cierre SSO", "follow", 4);
 }
 
-// Solo se llama desde fetchTelcelData, después de persistir el bloqueo preventivo.
+// Solo se llama desde fetchTelcelData, después de reservar el siguiente intento.
 async function fetchUsageOnce(creds, now, attemptId) {
   const basic = await fetchDynamicMtlBasic(now);
   if (loadState(now).attemptId !== attemptId) throw new TelcelError("wait", "Protección");
@@ -384,6 +395,9 @@ async function fetchUsageOnce(creds, now, attemptId) {
   let data;
   let revokeFailed = false;
   try {
+    // Una ejecución suspendida puede regresar después de otra consulta. Revocar
+    // su token en finally sin continuar ni sobrescribir el intento más reciente.
+    if (loadState(now).attemptId !== attemptId) throw new TelcelError("wait", "Protección");
     const tokens = await requestTelcel(`https://mi-telcel.smapps.mx/security/1.0.0/v2/token?user=${encodeURIComponent(normalizePhone(creds.phone))}&token=${encodeURIComponent(sso)}`,
       "GET", { "Authorization": `Basic ${basic}`, "scope": "token:mit|token:b2f", "Accept": "application/json",
         "Content-Type": "application/json", "App-Version": "0.14", "Code-Version": "38", "Device-Id": "DSK",
@@ -399,14 +413,21 @@ async function fetchUsageOnce(creds, now, attemptId) {
     catch (_) { throw new TelcelError("parse", "Consumo Home"); }
   } finally {
     try { await revokeSSO(sso); }
-    catch (_) {
+    catch (err) {
       revokeFailed = true;
-      // Se guarda aun si también falló la consulta. No ignorar un cierre no confirmado.
+      // Intentar siempre el cierre, incluso si falló el consumo. Un timeout/5xx
+      // conserva el intervalo de reintento; un rechazo exige revisión del servicio.
       const state = loadState(now);
-      state.paused = true;
-      state.message = "No se confirmó el cierre SSO. Cierra Mi Telcel, espera y revisa el acceso en Scriptable.";
-      state.nextAllowedAt = Math.max(state.nextAllowedAt, now.getTime() + cooldownInterval());
-      saveState(state);
+      if (state.attemptId === attemptId) {
+        state.paused = !(err.code === "network" || (err.code === "http" && err.status >= 500));
+        state.pauseReason = state.paused ? "service" : "";
+        state.retryPending = !state.paused;
+        state.message = state.paused
+          ? "No se confirmó el cierre SSO. Cierra Mi Telcel, espera y revisa el acceso en Scriptable."
+          : "No se confirmó el cierre SSO por un fallo temporal. Se reintentará automáticamente tras el intervalo de actualización.";
+        state.nextAllowedAt = now.getTime() + (state.paused ? cooldownInterval() : retryInterval());
+        saveState(state);
+      }
     }
   }
   return { data, revokeFailed };
@@ -419,21 +440,27 @@ async function fetchTelcelData(creds, { manual = false, now = new Date() } = {})
   if (!manual && !state.configured) throw new TelcelError("setup", "Configuración");
   const raw = creds || getStoredCredentials();
   assertCredentials(raw);
-  // Persistir antes de enviar credenciales. Si iOS mata el proceso, NO repetir el login.
+  // Reservar el intervalo ANTES de enviar credenciales. Si iOS mata el proceso,
+  // el próximo intento será tras tres horas, sin exigir un botón ni repetir de inmediato.
   const attemptId = typeof UUID !== "undefined" ? UUID.string() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-  state = { ...state, paused: true, lastAttemptAt: now.getTime(), attemptId,
-    nextAllowedAt: now.getTime() + cooldownInterval(),
-    message: "La consulta anterior no terminó. Espera y revisa el acceso en Scriptable." };
+  state = { ...state, paused: false, pauseReason: "", retryPending: true,
+    lastAttemptAt: now.getTime(), attemptId, nextAllowedAt: now.getTime() + retryInterval(),
+    message: "Consulta pendiente. Se reintentará automáticamente tras el intervalo de actualización." };
   saveState(state);
   try {
     const result = await fetchUsageOnce(raw, now, attemptId);
+    state = loadState(now);
+    if (state.attemptId !== attemptId) throw new TelcelError("wait", "Protección");
     if (!result.revokeFailed) {
       state.paused = false;
+      state.pauseReason = "";
+      state.retryPending = false;
       state.message = "";
       state.nextAllowedAt = now.getTime() + refreshInterval();
-      state.lastSuccessAt = now.getTime();
-      saveState(state);
     }
+    state.lastFailure = "";
+    state.lastSuccessAt = now.getTime();
+    saveState(state);
     // Incluso si falló la revocación, preservar el consumo que sí se obtuvo.
     writeJSON(CONFIG.cacheFileName, result.data);
     return result.data;
@@ -441,9 +468,13 @@ async function fetchTelcelData(creds, { manual = false, now = new Date() } = {})
     const safe = err instanceof TelcelError ? err : new TelcelError("format", "Consulta");
     state = loadState(now);
     if (state.attemptId !== attemptId) throw safe;
-    const transient = safe.code === "network" || (safe.code === "http" && safe.status >= 500);
-    const pause = state.message?.startsWith("No se confirmó") || (safe.stage.startsWith("SSO") && !transient)
-      || [400, 401, 403, 423, 429].includes(safe.status) || ["token", "storage"].includes(safe.code);
+    const staleBasic = safe.stage === "Intercambio B2F"
+      && ([400, 401].includes(safe.status) || safe.code === "token");
+    const transient = safe.code === "network" || (safe.code === "http" && safe.status >= 500)
+      || (staleBasic && state.lastFailure !== "b2f");
+    const closureNeedsReview = state.paused && state.pauseReason === "service";
+    const pause = state.paused || (!transient && (safe.stage.startsWith("SSO")
+      || [400, 401, 403, 423, 429].includes(safe.status) || ["token", "storage", "setup"].includes(safe.code)));
     if (safe.stage === "Intercambio B2F" && ([400, 401, 403].includes(safe.status) || safe.code === "token")) {
       // Un rechazo aquí puede ser configuración pública obsoleta, no contraseña incorrecta.
       try {
@@ -453,8 +484,11 @@ async function fetchTelcelData(creds, { manual = false, now = new Date() } = {})
       } catch (_) {}
     }
     state.paused = Boolean(pause);
-    if (!state.message?.startsWith("No se confirmó")) state.message = safe.message;
-    state.nextAllowedAt = now.getTime() + (pause ? cooldownInterval() : Math.max(refreshInterval(), minutes(CONFIG.retryMinutes)));
+    state.pauseReason = pause ? (state.pauseReason || (safe.code === "storage" ? "storage" : "access")) : "";
+    state.retryPending = !pause;
+    state.lastFailure = staleBasic ? "b2f" : "";
+    if (!closureNeedsReview) state.message = safe.message;
+    state.nextAllowedAt = now.getTime() + (pause ? cooldownInterval() : retryInterval());
     saveState(state);
     throw safe;
   }
@@ -471,7 +505,7 @@ function credentialFormHTML() {
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
-<title>Mi Telcel v2.2.1</title>
+<title>Mi Telcel v2.3.0</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:17px -apple-system,system-ui,sans-serif;padding:28px 20px}
 main{max-width:440px;margin:auto}h1{font-size:26px;margin:0 0 12px}p{color:#b8b8c0;line-height:1.45}label{display:block;font-weight:600;margin:24px 0 8px}
@@ -479,7 +513,7 @@ input{width:100%;padding:15px;border:1px solid #555;border-radius:12px;backgroun
 button{width:100%;margin-top:24px;padding:15px;border:0;border-radius:12px;background:#32d74b;color:#111;font:600 17px -apple-system,system-ui,sans-serif}
 button.secondary{margin-top:10px;background:#242428;color:#fff}#error{color:#ffd60a;min-height:24px}#ready{padding:12px 0}#ready p{color:#fff}
 </style></head><body><main>
-<h1>Configurar Mi Telcel v2.2.1</h1>
+<h1>Configurar Mi Telcel v2.3.0</h1>
 <p>Tu cuenta debe estar desbloqueada y los widgets Telcel anteriores desactivados.</p>
 <form id="form" novalidate autocomplete="off">
 <label for="phone">Número Telcel</label>
@@ -588,7 +622,7 @@ async function configureCredentials() {
   const { phone, password } = creds;
   const data = await validateTelcelCredentials(phone, password);
   // El consumo ya validó estas credenciales y el finally ya intentó revocar.
-  // Conservarlas aunque el cierre falle; la pausa sigue impidiendo otro login.
+  // Conservarlas aunque el cierre falle; se respeta el plazo o la revisión requerida.
   Keychain.set("TELCEL_PHONE", phone);
   Keychain.set("TELCEL_PASS", password);
   const updated = loadState();
@@ -1015,6 +1049,7 @@ function createWidget(data, state = {}, now = new Date(), message = "") {
   // Una sola línea. Los símbolos en modo texto evitan que iOS agrande los emoji.
   const footerText = state.paused
     ? `⏸︎ Acceso pausado · ${ageText}`
+    : state.retryPending ? `↻ Reintento auto · ${ageText}`
     : `${data.promo ? "Plan+Promo" : "Plan"} · ⏱︎ ${data.updatedAt || "--:--"}${data.fromCache ? ` ☁︎${age >= 60 ? ` ${ageText}` : ""}` : ""}`;
   const footer = w.addText(footerText);
   footer.font = Font.regularSystemFont(7.5);
