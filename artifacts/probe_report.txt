@@ -15,3 +15,14 @@ Plan: Telcel Libre 5 | Fecha de corte: 28 de noviembre | Vigencia: Faltan 21 dí
   - Bucket [0-1-0]: PROMO 50% DE DATOS UPSELL LIBRE -> Total: 10 GB | Usados: 0 MB | Disponibles: 10 GB
   - Bucket [0-2-0]: PROMO 50% DE DATOS 24 MDP -> Total: 5 GB | Usados: 5 GB | Disponibles: 0 MB
 ✅ Esquema de llaves extraído en artifacts/schema_summary.json
+
+=== Diagnóstico público de red Mi Telcel ===
+Sin credenciales, cookies, cuerpos de respuesta ni inicio de sesión.
+OPTIONS https://www.mitelcel.com/login | HTTP 405 | curl_exit=0 | TLS_verify=0 | respuesta=text | tiempo=0.256849s
+OPTIONS https://mi-telcel.smapps.mx/ | HTTP 200 | curl_exit=0 | TLS_verify=0 | respuesta=text | tiempo=0.053471s
+OPTIONS https://dev.smapps.mx:9000/sso/revoke | HTTP 000 | curl_exit=7 | TLS_verify=0 | respuesta=empty | tiempo=1.020303s
+POST https://www.mitelcel.com/oid-authorize-prod/revoke | HTTP 200 | curl_exit=0 | TLS_verify=0 | respuesta=object | tiempo=0.247992s
+curl_exit: 0=transporte completado, 5/6=DNS, 7=conexión, 28=timeout, 35=TLS, 60=certificado.
+Ruta publicada por el portal: POST https://www.mitelcel.com/oid-authorize-prod/revoke
+Fuente pública: https://www.mitelcel.com/assets/index-B5fRtyQ3.js
+Esta comprobación no autenticó una cuenta ni usó tokens de usuario.

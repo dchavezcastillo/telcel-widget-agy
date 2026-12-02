@@ -933,7 +933,7 @@ try {
 const resetSource = readFileSync("src/ResetearPassword.js", "utf8");
 const AsyncFunction = (async () => {}).constructor;
 const runReset = async (choice) => {
-  const store = new Map(["TELCEL_PASS", "TELCEL_PHONE", "BAIT_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY", "ATT_PASS", "ATT_PHONE"].map(k => [k, "x"]));
+  const store = new Map(["TELCEL_PASS", "TELCEL_PHONE", "BAIT_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY", "ATT_PASS", "ATT_PHONE", "TELCEL_V2_PENDING_SSO", "TELCEL_V2_PENDING_B2F"].map(k => [k, "x"]));
   let alerts = 0;
   const Alert = class {
     addAction() {} addDestructiveAction() {} addCancelAction() {}
@@ -944,11 +944,11 @@ const runReset = async (choice) => {
   return [...store.keys()];
 };
 assert.deepEqual(await runReset(0), ["BAIT_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY", "ATT_PASS", "ATT_PHONE"]);
-assert.deepEqual(await runReset(1), ["TELCEL_PASS", "TELCEL_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY", "ATT_PASS", "ATT_PHONE"]);
-assert.deepEqual(await runReset(2), ["TELCEL_PASS", "TELCEL_PHONE", "BAIT_PHONE", "ATT_PASS", "ATT_PHONE"]);
-assert.deepEqual(await runReset(3), ["TELCEL_PASS", "TELCEL_PHONE", "BAIT_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY"]);
+assert.deepEqual(await runReset(1), ["TELCEL_PASS", "TELCEL_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY", "ATT_PASS", "ATT_PHONE", "TELCEL_V2_PENDING_SSO", "TELCEL_V2_PENDING_B2F"]);
+assert.deepEqual(await runReset(2), ["TELCEL_PASS", "TELCEL_PHONE", "BAIT_PHONE", "ATT_PASS", "ATT_PHONE", "TELCEL_V2_PENDING_SSO", "TELCEL_V2_PENDING_B2F"]);
+assert.deepEqual(await runReset(3), ["TELCEL_PASS", "TELCEL_PHONE", "BAIT_PHONE", "MOVISTAR_PID", "MOVISTAR_GUARD_KEY", "TELCEL_V2_PENDING_SSO", "TELCEL_V2_PENDING_B2F"]);
 assert.deepEqual(await runReset(4), []);
-assert.equal((await runReset(-1)).length, 7);
+assert.equal((await runReset(-1)).length, 9);
 
 
 // 3. Test getCredentials in MiTelcelWidget

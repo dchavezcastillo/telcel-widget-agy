@@ -15,26 +15,38 @@ export async function testTelcelV2(fixtures) {
     return module.exports;
   };
   const v2 = await loadV2();
-  const globals = ["FileManager", "Keychain", "Request", "fetch", "config", "Script", "Alert", "WebView", "Timer", "Notification"];
+  const globals = ["FileManager", "Keychain", "Request", "fetch", "config", "Script", "Alert", "WebView", "Timer", "Notification", "args", "Data"];
   const originals = new Map(globals.map(k => [k, globalThis[k]]));
   const originalConfig = { ...v2.CONFIG };
   const originalWarn = console.warn;
   const originalPreview = ListWidget.prototype.presentSmall;
   const now = new Date("2026-11-25T18:00:00Z");
   const refreshMs = 3 * 3600000;
+  const retryMs = 15 * 60000;
   const phone = "0000000000";
   const password = "fake password + &= ñ";
-  let files, keys, calls, warnings, failure, storageFailure, started, loginGate;
+  const legacyRevokeURL = "https://dev.smapps.mx:9000/sso/revoke";
+  const officialRevokeURL = "https://www.mitelcel.com/oid-authorize-prod/revoke";
+  const isRevoke = req => [legacyRevokeURL, officialRevokeURL].includes(req.url);
+  let files, keys, calls, warnings, failure, storageFailure, started, loginGate, exchangeGate, revokeGate, onRevoke, usagePayload, requestClock, ssoToken;
+  const jwt = claims => [Buffer.from('{"alg":"RS256","typ":"JWT"}').toString("base64url"),
+    Buffer.from(JSON.stringify(claims)).toString("base64url"), "c2ltdWxhdGVk"].join(".");
   const path = name => `/mock/${name}`;
   const state = () => JSON.parse(files.get(path(v2.CONFIG.stateFileName)));
   const reset = (configured = true) => {
     files = new Map(); keys = new Map([["TELCEL_PHONE", phone], ["TELCEL_PASS", password]]);
     calls = []; warnings = []; failure = ""; storageFailure = false; started = null; loginGate = null;
+    exchangeGate = null; revokeGate = null; onRevoke = null;
+    requestClock = null;
+    ssoToken = "fake_sso";
+    usagePayload = fixtures[0];
+    globalThis.args = {};
     v2.CONFIG.authMethod = "oidc";
     v2.saveState({ version: 2, configured, paused: false, nextAllowedAt: 0 });
   };
   const respond = req => {
     calls.push(req);
+    requestClock?.(req);
     if (req.url.endsWith("/login") && req.url.includes("www.mitelcel.com")) {
       return { text: '<script src="./assets/index-test.js" type="module"></script>' };
     }
@@ -51,7 +63,7 @@ export async function testTelcelV2(fixtures) {
       const state = new URL(req.url).searchParams.get("state");
       return { statusCode: 302, location: `https://mtl.smapps.mx:1333/sso/callback?code=fake_code&state=${failure === "wrongState" ? "other" : state}` };
     }
-    if (req.url.endsWith("/oid-authorize-prod/token")) return { text: JSON.stringify({ access_token: "fake_sso" }) };
+    if (req.url.endsWith("/oid-authorize-prod/token")) return { text: JSON.stringify({ access_token: ssoToken }) };
     if (req.url.includes("/v2/token?")) {
       if (failure === "exchange401") return { statusCode: 401, text: "expired public key" };
       if (failure === "exchange403") return { statusCode: 403, text: "forbidden" };
@@ -59,7 +71,7 @@ export async function testTelcelV2(fixtures) {
       return { text: JSON.stringify({ tokenResponse: { tokens: [{ id: "token:b2f", access_token: "fake_b2f" }] } }) };
     }
     if (req.url.includes("/flow/home?")) {
-      if (failure === "home401") return { statusCode: 401, text: "unauthorized" };
+      if (["home401", "expiredB2FAndRevoke503"].includes(failure)) return { statusCode: 401, text: "unauthorized" };
       if (["home503", "homeAndRevoke503"].includes(failure)) return { statusCode: 503, text: "offline" };
       if (failure === "homeInvalid") return { text: "{}" };
       if (failure === "highUsage") return { text: JSON.stringify({ blocks: { children: [
@@ -69,12 +81,25 @@ export async function testTelcelV2(fixtures) {
         { id: "tabs-plans-v2-available-data-value-0-0-0", config: { value: 2000 } },
         { id: "tabs-plans-v2-limited-cutoff-message-0-0-0", config: { segments: [{ text: "Faltan 7 días" }] } }
       ] } }) };
-      return { text: JSON.stringify(fixtures[0]) };
+      return { text: JSON.stringify(usagePayload) };
     }
-    if (req.url.endsWith("/sso/revoke")) {
-      if (["revoke", "homeAndRevoke503"].includes(failure)) return { statusCode: 503, text: "offline" };
+    if (isRevoke(req)) {
+      onRevoke?.();
+      if (req.url === legacyRevokeURL && ["legacyRevokeNetwork", "officialRevokeHTML", "officialRevokeRedirect", "officialRevokeRejectJSON", "officialRevoke401"].includes(failure)) {
+        const error = new Error("unsafe URL and token"); error.code = "ECONNREFUSED"; throw error;
+      }
+      if (req.url === officialRevokeURL) {
+        if (failure === "officialRevokeHTML") return { text: "<!DOCTYPE html><html>login</html>", headers: { "Content-Type": "text/html" } };
+        if (failure === "officialRevokeRedirect") return { statusCode: 302, location: "https://other.example/login" };
+        if (failure === "officialRevokeRejectJSON") return { text: '{"error":"access_denied"}' };
+        if (failure === "officialRevoke401") return { statusCode: 401, text: "unauthorized" };
+      }
+      if (["revoke", "homeAndRevoke503", "expiredB2FAndRevoke503"].includes(failure)) return { statusCode: 503, text: "offline" };
       if (failure === "revokeTimeout") throw new Error("unsafe revoke token and URL");
+      if (failure === "revokeTLS") throw new Error(`Error Domain=NSURLErrorDomain Code=-1202 URL=unsafe_secret_${password}`);
+      if (failure === "revokeNativeTimeout") throw new Error(`NSURLErrorDomain error -1001 unsafe_secret_${password}`);
       if (failure === "revoke401") return { statusCode: 401, text: "unauthorized" };
+      if (failure === "revoke403") return { statusCode: 403, text: "forbidden" };
       return { text: "ok" };
     }
     if (req.url === "https://wbl.telcel-id.com:8443/login") {
@@ -88,6 +113,8 @@ export async function testTelcelV2(fixtures) {
     async loadString() {
       const r = respond(this);
       if (this.url.includes("/authorize?") && loginGate) await loginGate;
+      if (this.url.includes("/v2/token?") && exchangeGate) await exchangeGate;
+      if (isRevoke(this) && revokeGate) await revokeGate;
       this.response = { statusCode: r.statusCode || 200, headers: r.headers || {}, url: this.url };
       if (r.location) {
         const next = this.onRedirect(new MockRequest(r.location));
@@ -107,7 +134,7 @@ export async function testTelcelV2(fixtures) {
       remove: p => files.delete(p),
       writeString: (p, text) => { if (storageFailure) throw new Error("disk full"); files.set(p, text); }
     }) };
-    globalThis.Keychain = { contains: k => keys.has(k), get: k => keys.get(k), set: (k, v) => keys.set(k, v) };
+    globalThis.Keychain = { contains: k => keys.has(k), get: k => keys.get(k), set: (k, v) => keys.set(k, v), remove: k => keys.delete(k) };
     globalThis.Request = MockRequest;
     // Ninguna ruta puede escapar a la simulación por el transporte alternativo.
     globalThis.fetch = async () => { throw new Error("Unexpected real transport"); };
@@ -128,6 +155,24 @@ export async function testTelcelV2(fixtures) {
     assert.equal(v2.resolveAsset("./assets/index.js", "https://www.mitelcel.com/login"), "https://www.mitelcel.com/assets/index.js");
     assert.equal(v2.resolveAsset("//evil.test/index.js", "https://www.mitelcel.com/login"), null);
 
+    // exp solo se usa como metadato del token local, con margen de cinco minutos.
+    const expiration = now.getTime() / 1000 + 60;
+    assert.equal(v2.tokenExpiresAt(jwt({ exp: expiration })), expiration * 1000);
+    for (const bad of ["opaque_token", "a.b.c", jwt({}), jwt({ exp: "12" }), jwt({ exp: -1 }),
+      jwt({ exp: 1e100 }), jwt({ exp: expiration, iat: expiration + 1 })]) assert.equal(v2.tokenExpiresAt(bad), null);
+    const expiresSoon = jwt({ exp: expiration });
+    assert.equal(v2.canRenewExpiredSSO(expiresSoon, { lastLoginAttemptAt: now.getTime() }, new Date(now.getTime() + retryMs)), false);
+    assert.equal(v2.canRenewExpiredSSO(expiresSoon, { lastLoginAttemptAt: now.getTime() }, new Date(now.getTime() + 30 * 60000)), true);
+    assert.equal(v2.canRenewExpiredSSO(expiresSoon, {}, new Date(now.getTime() + 6 * 60000 - 1)), false);
+    assert.equal(v2.canRenewExpiredSSO(expiresSoon, {}, new Date(now.getTime() + 6 * 60000)), true);
+    // Transporte Scriptable: no depender de atob ni Buffer en el dispositivo.
+    const savedData = globalThis.Data;
+    globalThis.Data = { fromBase64String: text => ({ toRawString: encoding => {
+      assert.equal(encoding, "UTF-8"); return Buffer.from(text, "base64").toString("utf8");
+    } }) };
+    assert.equal(v2.tokenExpiresAt(expiresSoon), expiration * 1000);
+    if (savedData === undefined) delete globalThis.Data; else globalThis.Data = savedData;
+
     // El error de la captura era genérico: distinguir qué campo falló sin contactar Telcel.
     for (const [creds, code] of [
       [{ phone: "", password }, "phone"],
@@ -145,7 +190,7 @@ export async function testTelcelV2(fixtures) {
     started = () => {
       assert.equal(state().paused, false);
       assert.equal(state().retryPending, true); // Intervalo persistido antes de enviar contraseña.
-      assert.equal(state().nextAllowedAt, state().lastAttemptAt + refreshMs);
+      assert.equal(state().nextAllowedAt, state().lastAttemptAt + retryMs);
     };
     const data = await v2.fetchTelcelData(undefined, { now });
     assert.equal(data.totalMB, 15001);
@@ -169,6 +214,26 @@ export async function testTelcelV2(fixtures) {
     assert.equal(calls.length, count);
     await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
     assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+
+    // Reservar tiempo para revocar si las etapas anteriores agotan el presupuesto.
+    reset();
+    const originalDateNow = Date.now;
+    let wallClock = originalDateNow();
+    Date.now = () => wallClock;
+    requestClock = req => {
+      if (req.url.includes("/authorize?")) wallClock += 7000;
+      if (req.url.endsWith("/oid-authorize-prod/token")) wallClock += 7000;
+      if (req.url.includes("/v2/token?")) wallClock += 2000;
+    };
+    try {
+      await assert.rejects(() => v2.fetchTelcelData(undefined, { now }), e => e.code === "network");
+      assert.equal(calls.some(r => r.url.includes("/flow/home?")), false);
+      assert.equal(calls.find(r => r.url.includes("/v2/token?")).timeoutInterval, 2);
+      assert.equal(isRevoke(calls.at(-1)), true);
+      assert.equal(calls.at(-1).timeoutInterval, 2);
+      assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+      assert.equal(state().paused, false);
+    } finally { Date.now = originalDateNow; requestClock = null; }
 
     for (const scenario of ["login401", "login429", "emptyOIDC", "wrongState", "exchange403", "home401"]) {
       reset(); failure = scenario;
@@ -195,14 +260,14 @@ export async function testTelcelV2(fixtures) {
       await assert.rejects(() => v2.fetchTelcelData(undefined, { now }));
       assert.equal(state().paused, false); // Errores temporales no obligan a reingresar credenciales.
       assert.equal(state().retryPending, true);
-      assert.equal(state().nextAllowedAt, now.getTime() + refreshMs);
+      assert.equal(state().nextAllowedAt, now.getTime() + retryMs);
       assert.equal(calls.filter(r => r.url.endsWith("/sso/revoke")).length, ["timeout", "login503"].includes(scenario) ? 0 : 1);
       if (["exchange401", "emptyB2F"].includes(scenario)) assert(!files.has(path(v2.CONFIG.basicCacheFileName)));
       const beforeRetry = calls.length;
-      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs - 1) }), e => e.code === "wait");
+      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs - 1) }), e => e.code === "wait");
       assert.equal(calls.length, beforeRetry);
       failure = "";
-      await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
+      await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs) });
       assert.equal(state().paused, false);
       assert.equal(state().retryPending, false);
     }
@@ -219,10 +284,10 @@ export async function testTelcelV2(fixtures) {
     const afterInterruption = await loadV2();
     const attemptsAfterInterruption = calls.length;
     await assert.rejects(() => afterInterruption.fetchTelcelData(undefined,
-      { now: new Date(now.getTime() + refreshMs - 1) }), e => e.code === "wait");
+      { now: new Date(now.getTime() + retryMs - 1) }), e => e.code === "wait");
     assert.equal(calls.length, attemptsAfterInterruption);
     loginGate = null; started = null;
-    await afterInterruption.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
+    await afterInterruption.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs) });
     assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
     assert.equal(state().paused, false);
     assert.equal(state().retryPending, false);
@@ -233,13 +298,32 @@ export async function testTelcelV2(fixtures) {
     assert.equal(calls.filter(r => r.url.includes("/v2/token?")).length, 1);
     assert.equal(calls.filter(r => r.url.endsWith("/sso/revoke")).length, 2);
 
+    // Una respuesta B2F suspendida no recrea tokens ya eliminados por la
+    // ejecución que recuperó y cerró la misma sesión.
+    reset();
+    let releaseExchange, signalExchange;
+    exchangeGate = new Promise(resolve => { releaseExchange = resolve; });
+    const exchanging = new Promise(resolve => { signalExchange = resolve; });
+    requestClock = req => { if (req.url.includes("/v2/token?")) signalExchange(); };
+    const interruptedExchange = v2.fetchTelcelData(undefined, { now }).catch(err => err);
+    await exchanging;
+    exchangeGate = null; requestClock = null;
+    await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs) });
+    const afterRecoveredExchange = files.get(path(v2.CONFIG.stateFileName));
+    releaseExchange();
+    assert.equal((await interruptedExchange).code, "wait");
+    assert.equal(files.get(path(v2.CONFIG.stateFileName)), afterRecoveredExchange);
+    assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+    assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+
     // La recuperación de Basic tiene un solo reintento automático: si sigue
     // faltando B2F después de redescubrirla, hace falta revisar el servicio.
     for (const scenario of ["exchange401", "emptyB2F"]) {
       reset(); failure = scenario;
       await assert.rejects(() => v2.fetchTelcelData(undefined, { now }));
       assert.equal(state().paused, false);
-      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) }));
+      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs) }));
       assert.equal(state().paused, true);
       const requests = calls.length;
       await assert.rejects(() => v2.fetchTelcelData(undefined,
@@ -252,22 +336,288 @@ export async function testTelcelV2(fixtures) {
       reset(); failure = scenario;
       await v2.fetchTelcelData(undefined, { now });
       assert.equal(state().paused, false);
-      assert.equal(state().retryPending, true);
+      assert.equal(state().retryPending, false); // El consumo sí se actualizó.
+      assert.equal(state().cleanupPending, true);
+      assert.equal(keys.get(v2.CONFIG.pendingSSOKey), "fake_sso");
+      assert.equal(JSON.parse(keys.get(v2.CONFIG.pendingB2FKey)).token, "fake_b2f");
+      assert.match(state().message, scenario === "revoke" ? /Cierre SSO:.*HTTP 503/ : /Cierre SSO:.*conexión/);
       assert.equal(state().lastSuccessAt, now.getTime());
-      assert.equal(v2.loadState(now).nextAllowedAt, now.getTime() + refreshMs);
+      assert.equal(v2.loadState(now).nextAllowedAt, now.getTime() + retryMs);
       assert.equal(v2.loadCache(now).totalMB, 15001);
       const retryWidget = v2.createWidget(v2.loadCache(now), v2.loadState(now), now);
-      assert(retryWidget.texts.some(t => t.includes("Reintento auto")));
+      assert(retryWidget.texts.some(t => t.includes(scenario === "revoke" ? "Cierre HTTP 503" : "Cierre sin conexión") && t.includes(data.updatedAt)));
       assert(!retryWidget.texts.some(t => t.includes("Acceso pausado")));
-      assert.equal(retryWidget.refreshAfterDate.getTime(), now.getTime() + refreshMs);
+      assert.equal(retryWidget.refreshAfterDate.getTime(), now.getTime() + retryMs);
       const requestsBeforeRetry = calls.length;
       await assert.rejects(() => v2.fetchTelcelData(undefined,
-        { now: new Date(now.getTime() + refreshMs - 1) }), e => e.code === "wait");
+        { now: new Date(now.getTime() + retryMs - 1) }), e => e.code === "wait");
       assert.equal(calls.length, requestsBeforeRetry);
       failure = "";
-      await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
+      const recovered = await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs) });
       assert.equal(state().retryPending, false);
+      assert.equal(state().cleanupPending, false);
+      assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+      assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1, "Cerrar la sesión pendiente no inicia otra sesión");
+      assert.equal(recovered.fromCache, true);
+      assert.equal(recovered.updatedAtISO, now.toISOString());
+      assert.equal(state().lastSuccessAt, now.getTime());
+      assert.equal(v2.loadState(now).nextAllowedAt, now.getTime() + refreshMs);
       assert.equal(calls.filter(r => r.url.endsWith("/sso/revoke")).length, 2);
+      for (const text of files.values()) {
+        assert(!text.includes("fake_sso"));
+        assert(!text.includes("fake_b2f"));
+      }
+    }
+
+    // iOS puede terminar el proceso DURANTE el cierre. La caché y la sesión
+    // pendiente ya deben existir; una ejecución nueva solo recupera el cierre.
+    reset();
+    let releaseRevoke, signalRevoke;
+    revokeGate = new Promise(resolve => { releaseRevoke = resolve; });
+    const revoking = new Promise(resolve => { signalRevoke = resolve; });
+    onRevoke = () => {
+      assert.equal(v2.loadCache(now).updatedAtISO, now.toISOString());
+      assert.equal(state().lastSuccessAt, now.getTime());
+      assert.equal(keys.get(v2.CONFIG.pendingSSOKey), "fake_sso");
+      signalRevoke();
+    };
+    const interruptedClose = v2.fetchTelcelData(undefined, { now }).catch(err => err);
+    await revoking;
+    onRevoke = null;
+    const afterInterruptedClose = await loadV2();
+    await assert.rejects(() => afterInterruptedClose.fetchTelcelData(undefined,
+      { now: new Date(now.getTime() + retryMs - 1) }), e => e.code === "wait");
+    revokeGate = null;
+    await afterInterruptedClose.fetchTelcelData(undefined, { now: new Date(now.getTime() + retryMs) });
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+    assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+    assert.equal(state().nextAllowedAt, now.getTime() + refreshMs);
+    const recoveredState = files.get(path(v2.CONFIG.stateFileName));
+    releaseRevoke();
+    assert.equal((await interruptedClose).code, "wait");
+    assert.equal(files.get(path(v2.CONFIG.stateFileName)), recoveredState);
+    await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+
+    // Un cierre caído no congela el consumo: con datos vigentes solo revoca;
+    // a las tres horas consulta Home con el B2F de la MISMA sesión.
+    reset(); failure = "revoke";
+    await v2.fetchTelcelData(undefined, { now });
+    for (const elapsed of [retryMs, 2 * retryMs]) {
+      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + elapsed) }));
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+      assert.equal(v2.loadCache(new Date(now.getTime() + elapsed)).updatedAtISO, now.toISOString());
+    }
+    usagePayload = fixtures[1];
+    const duringOutage = await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
+    assert.equal(duringOutage.updatedAtISO, new Date(now.getTime() + refreshMs).toISOString());
+    assert.equal(duringOutage.fromCache, false);
+    assert.equal(duringOutage.totalMB, v2.parseTelcelResponse(fixtures[1], now).totalMB);
+    assert.equal(state().cleanupPending, true);
+    assert.equal(state().paused, false);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+    assert.equal(calls.filter(r => r.url.includes("/v2/token?")).length, 1);
+    assert.equal(calls.filter(r => r.url.includes("/flow/home?")).length, 2);
+    assert.equal(isRevoke(calls.at(-1)), true);
+    failure = "";
+    await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs + retryMs) });
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+    assert.equal(state().cleanupPending, false);
+    assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+    assert.equal(state().lastSuccessAt, now.getTime() + refreshMs);
+
+    // Actualizar desde 2.4.0: sin B2F guardado, intercambia el SSO pendiente;
+    // nunca reutiliza un B2F perteneciente a otra sesión ni envía la contraseña.
+    for (const savedB2F of [null, JSON.stringify({ sso: "other_sso", token: "other_b2f" })]) {
+      reset(); failure = "revoke";
+      await v2.fetchTelcelData(undefined, { now });
+      if (savedB2F) keys.set(v2.CONFIG.pendingB2FKey, savedB2F);
+      else keys.delete(v2.CONFIG.pendingB2FKey);
+      const migrated = await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) });
+      assert.equal(migrated.fromCache, false);
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+      assert.equal(calls.filter(r => r.url.includes("/v2/token?")).length, 2);
+      assert.equal(calls.filter(r => r.url.includes("/flow/home?")).at(-1).headers.Authorization, "Bearer fake_b2f");
+      assert.equal(isRevoke(calls.at(-1)), true);
+    }
+
+    // Si otra versión cambió la línea compartida en Keychain, confirmar el
+    // cierre anterior antes de autenticar; nunca consultar Home con su B2F.
+    reset(); failure = "revoke";
+    await v2.fetchTelcelData(undefined, { now });
+    keys.set("TELCEL_PHONE", "0000000001");
+    const beforeLineChange = calls.length;
+    await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) }), e => e.status === 503);
+    assert.equal(calls.length, beforeLineChange + 2);
+    assert.equal(isRevoke(calls.at(-1)), true);
+    failure = "";
+    await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs + retryMs) });
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).at(-1).headers.USERNAME, "520000000001");
+
+    // Una sesión pendiente vencida no demuestra que la contraseña sea inválida.
+    // Si se confirma su cierre, la próxima consulta puede abrir UNA sesión nueva.
+    for (const expired of ["home401", "exchange401"]) {
+      reset(); failure = "revoke";
+      await v2.fetchTelcelData(undefined, { now });
+      if (expired === "exchange401") keys.delete(v2.CONFIG.pendingB2FKey);
+      failure = expired;
+      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) }), e => e.status === 401);
+      assert.equal(state().paused, false);
+      assert.equal(state().cleanupPending, false);
+      assert.equal(state().retryPending, true);
+      assert.equal(state().lastSuccessAt, now.getTime());
+      assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+      failure = "";
+      await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs + retryMs) });
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+      assert.equal(state().retryPending, false);
+    }
+
+    // Si también falla el cierre, descartar el B2F vencido y conservar el SSO.
+    reset(); failure = "revoke";
+    await v2.fetchTelcelData(undefined, { now });
+    failure = "expiredB2FAndRevoke503";
+    await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs) }), e => e.status === 401);
+    assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+    assert.equal(keys.get(v2.CONFIG.pendingSSOKey), "fake_sso");
+    assert.equal(state().paused, false);
+    failure = "revoke";
+    await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + refreshMs + retryMs) });
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+    assert.equal(calls.filter(r => r.url.includes("/v2/token?")).length, 2);
+    assert.equal(state().lastSuccessAt, now.getTime() + refreshMs + retryMs);
+
+    // Reproduce once horas de caché: el puerto 9000 no conecta, pero el proxy
+    // oficial confirma el cierre ANTES de abrir una sola sesión nueva.
+    for (const foreground of [false, true]) {
+      reset(); failure = "revoke";
+      const oldSSO = jwt({ exp: now.getTime() / 1000 + 3600 });
+      ssoToken = oldSSO;
+      await v2.fetchTelcelData(undefined, { now });
+      const elevenHoursLater = new Date(now.getTime() + 11 * 3600000);
+      const freshSSO = jwt({ exp: elevenHoursLater.getTime() / 1000 + 3600 });
+      ssoToken = freshSSO;
+      failure = "legacyRevokeNetwork";
+      usagePayload = fixtures[1];
+      const recoveryStart = calls.length;
+      const freshUsage = await v2.fetchTelcelData(undefined, { now: elevenHoursLater, foreground });
+      const recovery = calls.slice(recoveryStart);
+      assert.equal(recovery[0].url.endsWith("/sso/revoke"), true);
+      assert.equal(recovery[0].body, `token=${encodeURIComponent(oldSSO)}&token_type=revoke`);
+      assert.equal(recovery.at(-1).body, `token=${encodeURIComponent(freshSSO)}&token_type=revoke`);
+      assert.equal(recovery.at(-1).url, officialRevokeURL);
+      assert(recovery.at(-1).timeoutInterval > 0 && recovery.at(-1).timeoutInterval <= (foreground ? 12 : 8));
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+      assert.equal(freshUsage.updatedAtISO, elevenHoursLater.toISOString());
+      assert.equal(freshUsage.fromCache, false);
+      assert.equal(state().lastSuccessAt, elevenHoursLater.getTime());
+      assert.equal(state().lastUsageError, null);
+      assert.equal(state().cleanupPending, false);
+      assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+      assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+      for (const text of files.values()) {
+        for (const secret of [oldSSO, freshSSO, phone, password]) assert(!text.includes(secret));
+      }
+      // Otro toque inmediato nunca abre una tercera sesión.
+      await assert.rejects(() => v2.fetchTelcelData(undefined,
+        { now: elevenHoursLater, manual: true, force: true }), e => e.code === "wait");
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+    }
+
+    // Si fallan AMBAS rutas, conservar incluso el JWT vencido y la caché. El
+    // vencimiento local no demuestra que el backend haya cerrado una sesión.
+    reset(); failure = "revoke";
+    ssoToken = jwt({ exp: now.getTime() / 1000 + 60 });
+    await v2.fetchTelcelData(undefined, { now });
+    const unclosedSSO = ssoToken;
+    await assert.rejects(() => v2.fetchTelcelData(undefined,
+      { now: new Date(now.getTime() + 11 * 3600000) }), e => e.status === 503);
+    assert.equal(keys.get(v2.CONFIG.pendingSSOKey), unclosedSSO);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+    assert.equal(state().lastSuccessAt, now.getTime());
+
+    // Con caché vigente, cerrar a través del proxy conserva la hora real del
+    // consumo y las tres horas del siguiente login.
+    reset(); failure = "revoke";
+    ssoToken = jwt({ exp: now.getTime() / 1000 + 60 });
+    await v2.fetchTelcelData(undefined, { now });
+    failure = "legacyRevokeNetwork";
+    const cachedAfterExpiry = await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + 30 * 60000) });
+    assert.equal(cachedAfterExpiry.fromCache, true);
+    assert.equal(cachedAfterExpiry.updatedAtISO, now.toISOString());
+    assert.equal(state().lastSuccessAt, now.getTime());
+    assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+    assert.equal(v2.loadState(now).nextAllowedAt, now.getTime() + refreshMs);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+
+    // HTML, redirecciones y JSON de rechazo nunca se confunden con un cierre.
+    for (const proxyFailure of ["officialRevokeHTML", "officialRevokeRedirect", "officialRevokeRejectJSON", "officialRevoke401"]) {
+      reset(); failure = proxyFailure;
+      await v2.fetchTelcelData(undefined, { now });
+      assert.equal(state().cleanupPending, true);
+      assert.equal(state().paused, true);
+      assert.equal(keys.get(v2.CONFIG.pendingSSOKey), "fake_sso");
+      assert.equal(calls.filter(r => r.url === officialRevokeURL).length, 1);
+      assert(!calls.some(r => r.url.startsWith("https://other.example")));
+      assert(!calls.some(r => r.allowInsecureRequest));
+    }
+
+    // Las dos rutas comparten ocho segundos; el proxy recibe solo el tiempo
+    // que queda después del intento heredado y el cuerpo conserva su encoding.
+    reset(); failure = "legacyRevokeNetwork";
+    const clockBeforeRevoke = Date.now;
+    let revokeClock = clockBeforeRevoke();
+    Date.now = () => revokeClock;
+    requestClock = req => { if (req.url === legacyRevokeURL) revokeClock += 2000; };
+    try {
+      await v2.fetchTelcelData(undefined, { now });
+      assert.equal(calls.find(r => r.url === legacyRevokeURL).timeoutInterval, 2);
+      assert.equal(calls.find(r => r.url === officialRevokeURL).timeoutInterval, 6);
+      assert.equal(calls.find(r => r.url === officialRevokeURL).body, "token=fake_sso&token_type=revoke");
+      assert.equal(state().cleanupPending, false);
+      assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+    } finally { Date.now = clockBeforeRevoke; requestClock = null; }
+
+    // Un fallo del nuevo login conserva los datos antiguos y pausa el acceso.
+    reset(); failure = "revoke";
+    ssoToken = jwt({ exp: now.getTime() / 1000 + 60 });
+    await v2.fetchTelcelData(undefined, { now });
+    failure = "login401";
+    await assert.rejects(() => v2.fetchTelcelData(undefined,
+      { now: new Date(now.getTime() + 11 * 3600000) }), e => e.status === 401);
+    assert.equal(state().paused, true);
+    assert.equal(state().lastSuccessAt, now.getTime());
+    assert.equal(v2.loadCache(now).updatedAtISO, now.toISOString());
+
+    // Una antigüedad de once horas no prueba expiración de tokens opacos o
+    // vigentes; un cierre 403 tampoco autoriza iniciar otra sesión.
+    for (const scenario of ["opaque", "unexpired", "forbidden"]) {
+      reset(); failure = "revoke";
+      if (scenario !== "opaque") ssoToken = jwt({ exp: now.getTime() / 1000 + (scenario === "unexpired" ? 48 : 1) * 3600 });
+      await v2.fetchTelcelData(undefined, { now });
+      failure = scenario === "forbidden" ? "revoke403" : "expiredB2FAndRevoke503";
+      await assert.rejects(() => v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + 11 * 3600000) }));
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+      assert.equal(state().lastSuccessAt, now.getTime());
+      if (scenario !== "forbidden") {
+        assert.equal(state().lastUsageError.status, 401);
+        assert.equal(state().lastCleanupError.status, 503);
+        const failedWidget = v2.createWidget(v2.loadCache(new Date(now.getTime() + 11 * 3600000)), state());
+        assert(failedWidget.texts.some(t => t.includes("Sesión vencida")));
+        assert.match(state().message, /Consumo Home:.*HTTP 401/);
+      }
+    }
+    // Los errores nativos conservan la categoría sin copiar URLs ni secretos.
+    for (const [nativeFailure, reason, label] of [["revokeTLS", "tls", "Cierre TLS"], ["revokeNativeTimeout", "timeout", "Cierre agotado"]]) {
+      reset(); failure = nativeFailure;
+      await v2.fetchTelcelData(undefined, { now });
+      assert.equal(state().lastCleanupError.reason, reason);
+      const errorWidget = v2.createWidget(v2.loadCache(now), state(), now);
+      assert(errorWidget.texts.some(t => t.includes(label)));
+      for (const text of files.values()) assert(!text.includes("unsafe_secret_"));
     }
     // Un rechazo explícito del cierre sí requiere revisión y no lo borra la migración.
     reset(); failure = "revoke401";
@@ -307,7 +657,7 @@ export async function testTelcelV2(fixtures) {
       for (const elapsed of [20 * 60000, 2 * 3600000, 16 * 3600000]) {
         const migrated = v2.loadState(new Date(now.getTime() + elapsed));
         assert.equal(migrated.paused, false);
-        assert.equal(migrated.nextAllowedAt, now.getTime() + refreshMs);
+        assert.equal(migrated.nextAllowedAt, now.getTime() + retryMs);
       }
       await v2.fetchTelcelData(undefined, { now: new Date(now.getTime() + 16 * 3600000) });
       assert.equal(state().paused, false);
@@ -409,6 +759,7 @@ export async function testTelcelV2(fixtures) {
       const s = v2.loadState();
       const last = Date.now() - refreshMs - 1000;
       Object.assign(s, { lastSuccessAt: last, lastAttemptAt: last, nextAllowedAt: last + refreshMs });
+      if (s.cleanupPending) s.lastCleanupAttemptAt = last;
       v2.saveState(s);
     };
     for (const inWidget of [true, false, true]) {
@@ -420,6 +771,7 @@ export async function testTelcelV2(fixtures) {
       assert.equal(calls.filter(r => r.url.includes("/authorize?")).at(-1).headers.PASSWORD, savedPassword);
       assert.equal(forms.length, capturedForms);
       assert(state().nextAllowedAt > Date.now() + refreshMs - 60000);
+      if (inWidget) assert(Number.isFinite(state().lastWidgetRunAt));
       const after = calls.length;
       await v2.main();
       assert.equal(calls.length, after);
@@ -431,11 +783,12 @@ export async function testTelcelV2(fixtures) {
     makeDue(); failure = "revoke";
     await v2.main();
     assert.equal(state().paused, false);
-    assert.equal(state().retryPending, true);
+    assert.equal(state().retryPending, false);
+    assert.equal(state().cleanupPending, true);
     makeDue(); failure = "";
     const beforeAutomaticRetry = calls.filter(r => r.url.includes("/authorize?")).length;
     await v2.main();
-    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, beforeAutomaticRetry + 1);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, beforeAutomaticRetry);
     assert.equal(state().retryPending, false);
     assert.equal(forms.length, capturedForms);
     assert(!rendered.texts.some(t => t.includes("Acceso pausado")));
@@ -468,8 +821,146 @@ export async function testTelcelV2(fixtures) {
     await v2.main();
     assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, beforeResume + 1);
 
+    // Un toque solicita datos nuevos en lugar de abrir el menú de caché. El caso
+    // reproduce 55 GB de plan + 28 GB de promo, ahora con 8.5 GB consumidos.
+    reset();
+    globalThis.config = { runsInApp: true, runsInWidget: false };
+    await v2.fetchTelcelData(undefined, { now: new Date(Date.now() - 20 * 60000) });
+    usagePayload = { blocks: { children: [
+      ...[["0-0-0", 55000, 8500, 46500], ["0-1-0", 28000, 0, 28000]].flatMap(([suffix, total, used, available]) => [
+        { id: `tabs-plans-v2-plan-name-${suffix}`, config: { value: suffix === "0-0-0" ? "Datos de mi plan" : "Datos Promocionales" } },
+        { id: `tabs-plans-v2-total-data-value-${suffix}`, config: { value: total } },
+        { id: `tabs-plans-v2-used-data-value-${suffix}`, config: { value: used } },
+        { id: `tabs-plans-v2-available-data-value-${suffix}`, config: { value: available } }
+      ]),
+      { id: "tabs-plans-v2-limited-cutoff-message-0-0-0", config: { segments: [{ text: "Faltan 20 días" }] } }
+    ] } };
+    globalThis.args = { queryParameters: { action: "refresh" } };
+    const OriginalAlert = globalThis.Alert;
+    const OriginalWebView = globalThis.WebView;
+    let previews = 0;
+    ListWidget.prototype.presentSmall = async () => { previews++; };
+    globalThis.Alert = class { constructor() { throw new Error("El toque no debe abrir menús"); } };
+    globalThis.WebView = class { constructor() { throw new Error("No volver a pedir credenciales"); } };
+    await v2.main();
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+    assert.equal(v2.loadCache().consumedMB, 8500);
+    assert.equal(v2.loadCache().availableMB, 74500);
+    assert(rendered.texts.includes("● 8.50 GB"));
+    assert(rendered.images.some(img => img.texts.includes("74.50 GB")));
+    assert.equal(rendered.url, "scriptable:///run?scriptName=MiTelcelWidgetv2&action=refresh");
+    const afterTap = calls.length;
+    await v2.main();
+    assert.equal(calls.length, afterTap, "No repetir el login al tocar de nuevo inmediatamente");
+
+    // Tocar con cierre pendiente y el intervalo cumplido consulta Home en esa
+    // ejecución, aunque los datos aún tengan menos de tres horas.
+    reset(); failure = "revoke";
+    globalThis.config = { runsInApp: true, runsInWidget: false };
+    await v2.fetchTelcelData(undefined, { now: new Date(Date.now() - 20 * 60000) });
+    usagePayload = fixtures[1];
+    failure = "";
+    globalThis.args = { queryParameters: { action: "refresh" } };
+    await v2.main();
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+    assert.equal(calls.filter(r => r.url.includes("/flow/home?")).length, 2);
+    assert.equal(v2.loadCache().totalMB, v2.parseTelcelResponse(fixtures[1]).totalMB);
+    assert.equal(state().cleanupPending, false);
+    const afterPendingTap = calls.length;
+    await v2.main();
+    assert.equal(calls.length, afterPendingTap);
+
+    // La captura mostraba cuatro minutos de espera del cierre, con datos de
+    // once horas. La actualización de ruta recupera también un SSO opaco sin
+    // esperar el plazo heredado; confirma el cierre antes de enviar credenciales.
+    reset(); failure = "revoke";
+    globalThis.Alert = OriginalAlert;
+    globalThis.config = { runsInApp: true, runsInWidget: false };
+    const oldConsultation = new Date(Date.now() - 11 * 3600000);
+    ssoToken = "legacy_opaque_sso";
+    await v2.fetchTelcelData(undefined, { now: oldConsultation });
+    const oldPendingState = v2.loadState();
+    oldPendingState.lastAttemptAt = Date.now() - 11 * 60000;
+    oldPendingState.lastCleanupAttemptAt = oldPendingState.lastAttemptAt;
+    oldPendingState.nextAllowedAt = Date.now() + 4 * 60000;
+    oldPendingState.message = "Cierre SSO pendiente; se reintentará sin iniciar otra sesión en 15 minutos.";
+    delete oldPendingState.revokeRouteVersion;
+    v2.saveState(oldPendingState);
+    ssoToken = "fresh_opaque_sso";
+    failure = "legacyRevokeNetwork";
+    usagePayload = fixtures[1];
+    await v2.main();
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+    assert(state().lastSuccessAt > oldConsultation.getTime() + 10 * 3600000);
+    assert(state().lastLoginAttemptAt > oldConsultation.getTime() + 10 * 3600000);
+    assert.equal(state().lastUsageError, null);
+    assert.equal(state().message, "");
+    assert.equal(state().cleanupPending, false);
+    assert.equal(state().revokeRouteVersion, v2.CONFIG.revokeRouteVersion);
+    assert(!rendered.texts.some(t => t.includes("Cierre") || t.includes("11 h")));
+    const afterPlayRecovery = calls.length;
+    await v2.main();
+    assert.equal(calls.length, afterPlayRecovery);
+
+    // Atajos y Siri nunca presentan formularios, diálogos ni previsualizaciones,
+    // incluso sin configuración, durante un error o al estar el acceso pausado.
+    let shortcutOutput;
+    globalThis.Script.setShortcutOutput = output => { shortcutOutput = output; };
+    for (const mode of ["siri", "parameter", "extension"]) {
+      reset();
+      globalThis.config = mode === "siri" ? { runsWithSiri: true }
+        : mode === "extension" ? { runsInApp: false, runsInActionExtension: true } : { runsInApp: true };
+      if (mode === "parameter") globalThis.args = { shortcutParameter: "refresh" };
+      const previewsBefore = previews;
+      await v2.main();
+      assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 1);
+      assert.equal(previews, previewsBefore);
+      const afterRun = calls.length;
+      await v2.main();
+      assert.equal(calls.length, afterRun);
+      if (mode !== "extension") {
+        assert.equal(shortcutOutput.status, "ok");
+        assert.equal(shortcutOutput.fromCache, true);
+        assert(Number.isFinite(state().lastShortcutRunAt));
+      }
+    }
+    for (const scenario of ["setup", "login401", "timeout", "revoke"]) {
+      reset(scenario !== "setup");
+      globalThis.config = { runsWithSiri: true, runsInApp: false };
+      if (scenario !== "setup") failure = scenario;
+      const previewsBefore = previews;
+      await v2.main();
+      assert.equal(previews, previewsBefore);
+      assert.equal(shortcutOutput.status, { setup: "setup_required", login401: "paused", timeout: "retry_pending", revoke: "cleanup_pending" }[scenario]);
+      const afterRun = calls.length;
+      await v2.main();
+      assert.equal(calls.length, afterRun);
+      if (scenario === "login401") {
+        const paused = state();
+        paused.nextAllowedAt = Date.now() - 1;
+        v2.saveState(paused);
+        failure = "";
+        globalThis.args = { shortcutParameter: "refresh" };
+        await v2.main();
+        assert.equal(calls.length, afterRun, "La automatización explícita tampoco levanta una pausa de acceso");
+        assert.equal(shortcutOutput.status, "paused");
+      }
+    }
+    // La petición explícita de Atajos tolera el desfase con la actualización del
+    // widget, respeta 15 min entre accesos y no levanta una pausa por rechazo.
+    reset();
+    await v2.fetchTelcelData(undefined, { now: new Date(Date.now() - 20 * 60000) });
+    globalThis.config = { runsWithSiri: true, runsInApp: false };
+    globalThis.args = { shortcutParameter: "refresh" };
+    await v2.main();
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+    assert.equal(shortcutOutput.fromCache, false);
+    globalThis.Alert = OriginalAlert;
+    globalThis.WebView = OriginalWebView;
+    ListWidget.prototype.presentSmall = async () => {};
+
     // Corregir errores en el mismo DOM, sin consultas ni pausas de acceso nuevas.
-    globalThis.config.runsInWidget = false;
+    globalThis.config = { runsInWidget: false };
     for (const [values, expectedMessage] of [
       [[phone, ""], /Escribe tu contraseña/],
       [[phone, "   "], /Escribe tu contraseña/],
@@ -727,8 +1218,15 @@ export async function testTelcelV2(fixtures) {
     assert.equal(state().paused, false);
     assert(v2.loadCache());
     assert.equal(scheduled.length, 0);
+    // Guardar el consumo antes del cierre no autoriza avisos hasta confirmarlo.
+    reset(); failure = "highUsage"; notificationFailure = false; scheduled = [];
+    onRevoke = () => { failure = "revoke"; };
+    await v2.main();
+    assert.equal(state().cleanupPending, true);
+    assert(v2.loadCache());
+    assert.equal(scheduled.length, 0);
     console.log("✅ Alertas Telcel: umbrales, caché, ciclos, 24 h, permisos y revocación previa sin red.");
-    console.log("✅ Telcel v2: acceso, revocación, pausa persistente, caché y actualización sin red.");
+    console.log("✅ Telcel v2: proxy oficial de revocación, puerto 9000 caído, recuperación tras 11 h, TLS, presupuesto y Atajos sin red.");
   } finally {
     for (const [key, value] of originals) {
       if (value === undefined) delete globalThis[key]; else globalThis[key] = value;

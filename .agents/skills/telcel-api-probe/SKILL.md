@@ -5,6 +5,22 @@ description: Autentica contra Mi Telcel vía WebLogin SSO (wbl.telcel-id.com:844
 
 # Protocolo de Ejecución: Telcel API Probe
 
+Si el problema es una conexión fallida y no necesitas autenticar una cuenta, usa
+`zsh .agents/skills/telcel-api-probe/scripts/probe_telcel.sh --network-only`.
+Este modo no lee `.env` ni cookies y solo comprueba transporte con solicitudes
+OPTIONS públicas; la ruta oficial de revocación se comprueba con POST y token
+vacío, sin token de cuenta. Revisa únicamente `artifacts/probe_report.txt` y
+`artifacts/schema_summary.json`. Un HTTP 401/404/405 confirma conectividad; un
+`curl_exit` distinto de cero identifica un fallo anterior a una respuesta HTTP.
+
+Para localizar las rutas de cierre publicadas por el portal, usa
+`zsh .agents/skills/telcel-api-probe/scripts/probe_telcel.sh --public-config`.
+Solo descarga HTML/JavaScript público de `www.mitelcel.com`, sin autenticación.
+Los fragmentos relevantes se resumen en los mismos dos artefactos permitidos;
+no ejecutes el código descargado ni uses una ruta alternativa sin verificarla.
+
+Para probar una cuenta y sus consumos:
+
 Sigue estos pasos en orden estricto:
 
 1. **Verificación de Entorno (Sin leer secretos):**
@@ -13,7 +29,7 @@ Sigue estos pasos en orden estricto:
 2. **Ejecución del Probe como Caja Negra:**
    Ejecuta el script de pruebas incluido en la skill:
    `zsh .agents/skills/telcel-api-probe/scripts/probe_telcel.sh`
-   *(El script ejecuta el login SSO en `wbl.telcel-id.com:8443/login`, intercambia tokens `token:mit|token:b2f` en `mi-telcel.smapps.mx/security/1.0.0/v2/token`, valida el perfil en `/users/1.0.0/v2/info/validate`, consulta el Home Flow en `api.journeys.telcel.wavebybemobi.com/api/components/flow/home` —extrayendo tanto **Datos de mi plan (`0-0-0`)** como **Datos Promocionales (`0-1-0`)** y la **Fecha de corte (`plan-details-row-template-col-2-0-0`)**—, consulta consumo/paquetes/plan y revoca el token SSO en `dev.smapps.mx:9000/sso/revoke` al salir).*
+   *(El script ejecuta el login SSO en `wbl.telcel-id.com:8443/login`, intercambia tokens `token:mit|token:b2f` en `mi-telcel.smapps.mx/security/1.0.0/v2/token`, valida el perfil en `/users/1.0.0/v2/info/validate`, consulta el Home Flow en `api.journeys.telcel.wavebybemobi.com/api/components/flow/home` —extrayendo tanto **Datos de mi plan (`0-0-0`)** como **Datos Promocionales (`0-1-0`)** y la **Fecha de corte (`plan-details-row-template-col-2-0-0`)**—, consulta consumo/paquetes/plan y revoca el token SSO al salir. El trap intenta `dev.smapps.mx:9000/sso/revoke` y, ante fallo de conexión o indisponibilidad, usa `https://www.mitelcel.com/oid-authorize-prod/revoke`, publicado por el portal. Ambas llamadas usan `token` y `token_type=revoke`; los logs solo incluyen estados HTTP/curl.)*
 
 3. **Análisis de Resultados y Artefactos:**
    - Revisa el código de salida y el desglose de buckets (Plan + Promo + Vigencia) en `artifacts/probe_report.txt`.

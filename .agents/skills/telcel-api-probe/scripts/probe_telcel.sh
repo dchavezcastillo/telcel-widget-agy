@@ -9,6 +9,118 @@ REPORT_FILE="$ARTIFACTS_DIR/probe_report.txt"
 
 mkdir -p "$ARTIFACTS_DIR"
 
+# Comprobación pública de transporte: no lee .env, cookies ni tokens y no inicia
+# sesión. HTTP 401/404/405 también confirma que DNS/TCP/TLS sí llegaron al servidor.
+if [[ "${1:-}" == "--network-only" ]]; then
+  command -v jq >/dev/null 2>&1 || { echo "❌ Falta jq para generar el informe."; exit 1; }
+  NETWORK_TMP="$(mktemp -d "$ARTIFACTS_DIR/.network-check.XXXXXX")"
+  trap 'rm -rf "$NETWORK_TMP"' EXIT
+  NETWORK_URLS=(
+    "https://www.mitelcel.com/login"
+    "https://mi-telcel.smapps.mx/"
+    "https://dev.smapps.mx:9000/sso/revoke"
+    "https://www.mitelcel.com/oid-authorize-prod/revoke"
+  )
+  for index in {1..${#NETWORK_URLS}}; do
+    (
+      curl_code=0
+      network_method=OPTIONS
+      network_body=()
+      if [[ "${NETWORK_URLS[$index]}" == "https://www.mitelcel.com/oid-authorize-prod/revoke" ]]; then
+        network_method=POST
+        network_body=(--header "Content-Type: application/x-www-form-urlencoded" --data "token=&token_type=revoke")
+      fi
+      curl -s --connect-timeout 4 --max-time 8 --max-filesize 262144 --request "$network_method" "${network_body[@]}" \
+        --output "$NETWORK_TMP/body-$index" --write-out '{"http":"%{http_code}","content_type":"%{content_type}","tls_verify":%{ssl_verify_result},"connect_seconds":%{time_connect},"total_seconds":%{time_total}}' \
+        "${NETWORK_URLS[$index]}" > "$NETWORK_TMP/$index.json" || curl_code=$?
+      body_kind=empty
+      if [[ -s "$NETWORK_TMP/body-$index" ]]; then
+        body_kind="$(jq -Rrs 'try (fromjson | type) catch (if test("(?i)^\\s*(<!doctype|<html)") then "html" else "text" end)' "$NETWORK_TMP/body-$index")"
+      fi
+      jq --arg url "${NETWORK_URLS[$index]}" --arg method "$network_method" --arg body_kind "$body_kind" --argjson curl_exit "$curl_code" \
+        '. + {url: $url, method: $method, response_kind: $body_kind, curl_exit: $curl_exit}' "$NETWORK_TMP/$index.json" > "$NETWORK_TMP/result-$index.json"
+    ) &
+  done
+  wait
+  jq -s '{mode: "network_only", checks: .}' "$NETWORK_TMP"/result-*.json > "$ARTIFACTS_DIR/schema_summary.json"
+  {
+    echo "=== Diagnóstico público de red Mi Telcel ==="
+    echo "Sin credenciales, cookies, cuerpos de respuesta ni inicio de sesión."
+    jq -r '.checks[] | "\(.method) \(.url) | HTTP \(.http) | curl_exit=\(.curl_exit) | TLS_verify=\(.tls_verify) | respuesta=\(.response_kind) | tiempo=\(.total_seconds)s"' "$ARTIFACTS_DIR/schema_summary.json"
+    echo "curl_exit: 0=transporte completado, 5/6=DNS, 7=conexión, 28=timeout, 35=TLS, 60=certificado."
+  } | tee "$REPORT_FILE"
+  jq -e --argjson expected "${#NETWORK_URLS}" '.checks | length == $expected and all(.curl_exit == 0)' "$ARTIFACTS_DIR/schema_summary.json" > /dev/null || exit 3
+  exit 0
+fi
+
+if [[ "${1:-}" == "--public-config" ]]; then
+  python3 - "$REPORT_FILE" "$ARTIFACTS_DIR/schema_summary.json" <<'PY'
+import json
+import re
+import subprocess
+import sys
+import urllib.parse
+
+report_path, schema_path = sys.argv[1:]
+origin = "https://www.mitelcel.com"
+result = {"mode": "public_config", "pages": [], "assets": [], "auth_references": []}
+
+def public_get(url, limit):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.netloc != "www.mitelcel.com":
+        raise ValueError("unexpected_public_origin")
+    response = subprocess.run(["curl", "--fail", "--silent", "--connect-timeout", "4",
+        "--max-time", "8", "--max-filesize", str(limit), "--user-agent", "Mozilla/5.0", url],
+        check=True, capture_output=True)
+    if len(response.stdout) > limit:
+        raise ValueError("public_asset_too_large")
+    return response.stdout.decode("utf-8", errors="replace")
+
+seen = set()
+for page in [origin + "/login", origin + "/mitelcel/login"]:
+    try:
+        html = public_get(page, 512000)
+        result["pages"].append({"url": page, "downloaded": True})
+        scripts = re.findall(r'<script\b[^>]*\bsrc\s*=\s*[\"\']([^\"\']+\.js(?:\?[^\"\']*)?)[\"\']', html, flags=re.I)
+        for src in scripts[:3]:
+            asset = urllib.parse.urljoin(page, src)
+            if asset in seen or urllib.parse.urlsplit(asset).netloc != "www.mitelcel.com":
+                continue
+            seen.add(asset)
+            try:
+                source = public_get(asset, 8000000)
+                result["assets"].append({"url": asset, "downloaded": True})
+                positions = set()
+                for needle in [r"SSO_USERINFO_URL", r"SMAPPS_BASE_ORIGIN", r"revokeUrl", r"/revoke", r"token_type", r"end_session_endpoint"]:
+                    for match in list(re.finditer(needle, source, flags=re.I))[:12]:
+                        if any(abs(match.start() - p) < 250 for p in positions):
+                            continue
+                        positions.add(match.start())
+                        context = source[max(0, match.start() - 180):match.end() + 360]
+                        # No respuestas de cuentas: solo fragmentos del bundle público.
+                        context = re.sub(r'[A-Za-z0-9_+/=-]{160,}', '[long_public_literal_omitted]', context)
+                        result["auth_references"].append({"asset": asset, "context": context})
+            except Exception as error:
+                result["assets"].append({"url": asset, "downloaded": False, "error_type": type(error).__name__})
+    except Exception as error:
+        result["pages"].append({"url": page, "downloaded": False, "error_type": type(error).__name__})
+
+with open(schema_path, "w") as output:
+    json.dump(result, output, ensure_ascii=False, indent=2)
+lines = ["=== Rutas de cierre en el código público de Mi Telcel ===", "Sin autenticación, .env, cookies ni tokens de usuario."]
+for reference in result["auth_references"]:
+    lines.extend([reference["asset"], reference["context"]])
+if not result["auth_references"]:
+    lines.append("No se localizaron referencias públicas de cierre en los recursos descargados.")
+with open(report_path, "w") as output:
+    output.write("\n".join(lines) + "\n")
+print("\n".join(lines))
+if not any(asset["downloaded"] for asset in result["assets"]):
+    sys.exit(3)
+PY
+  exit $?
+fi
+
 UA="Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
 # Obtener token MTL_BASIC de forma dinámica
@@ -60,13 +172,26 @@ PASS_B64="$(printf '%s' "$TELCEL_PASS" | tr -d '[:space:]' | base64 | tr -d '\r\
 cleanup() {
   if [[ -n "$SSO_TOKEN" ]]; then
     echo "🔒 Revocando sesión SSO activa en Mi Telcel (/sso/revoke)..."
-    curl -s -X POST "https://dev.smapps.mx:9000/sso/revoke" \
+    REVOKE_EXIT=0
+    HTTP_REVOKE="$(curl -s --connect-timeout 2 --max-time 2 -o /dev/null -w '%{http_code}' \
+      -X POST "https://dev.smapps.mx:9000/sso/revoke" \
       -H "Content-Type: application/x-www-form-urlencoded" \
       -H "Accept: application/json" \
       --data-urlencode "token=$SSO_TOKEN" \
-      --data-urlencode "token_type=revoke" > /dev/null || true
+      --data-urlencode "token_type=revoke")" || REVOKE_EXIT=$?
+    echo "Revoke SSO legacy HTTP Status: $HTTP_REVOKE | curl_exit=$REVOKE_EXIT" | tee -a "$REPORT_FILE"
+    if [[ "$REVOKE_EXIT" -ne 0 || "$HTTP_REVOKE" == 000 || "$HTTP_REVOKE" == 5* || "$HTTP_REVOKE" == 404 || "$HTTP_REVOKE" == 405 ]]; then
+      REVOKE_EXIT=0
+      HTTP_REVOKE="$(curl -s --connect-timeout 4 --max-time 8 -o /dev/null -w '%{http_code}' \
+        -X POST "https://www.mitelcel.com/oid-authorize-prod/revoke" \
+        -H "Content-Type: application/x-www-form-urlencoded" \
+        -H "Accept: application/json" \
+        --data-urlencode "token=$SSO_TOKEN" \
+        --data-urlencode "token_type=revoke")" || REVOKE_EXIT=$?
+      echo "Revoke SSO official proxy HTTP Status: $HTTP_REVOKE | curl_exit=$REVOKE_EXIT" | tee -a "$REPORT_FILE"
+    fi
   fi
-  rm -f "$COOKIE_JAR" "$ARTIFACTS_DIR/login_output.json" "$ARTIFACTS_DIR/token_exchange.json" "$ARTIFACTS_DIR"/.status_*
+  rm -f "$COOKIE_JAR" "$ARTIFACTS_DIR/login_output.json" "$ARTIFACTS_DIR/token_exchange.json" "$ARTIFACTS_DIR"/.status_*(N)
 }
 trap cleanup EXIT
 

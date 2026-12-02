@@ -162,6 +162,20 @@ Revoca el token SSO inmediatamente después de actualizar el widget para evitar 
 - **Headers:** `Content-Type: application/x-www-form-urlencoded`, `Accept: application/json`
 - **Body:** `token={sso_token}&token_type=revoke`
 
+La v2 de Scriptable y el probe conservan ese intento obligatorio en `finally` /
+`trap` y usan `POST https://www.mitelcel.com/oid-authorize-prod/revoke` como
+respaldo cuando la ruta heredada no está disponible. El cuerpo es el mismo. El
+bundle público del portal define `SSO_USERINFO_URL=/oid-authorize-prod/userinfo`
+y construye `revokeUrl()` sustituyendo `/userinfo` por `/revoke`.
+[Código publicado por Mi Telcel](https://www.mitelcel.com/assets/index-B5fRtyQ3.js).
+
+La comprobación pública desde este entorno encontró conexión rechazada
+en el puerto 9000 (`curl_exit=7`) y HTTP 200/JSON por el proxy al enviar un token
+vacío. Esto confirma transporte y la ruta publicada; no valida el cierre de una
+cuenta real. La v2 comparte el presupuesto de cierre entre ambas rutas, conserva
+TLS y no sigue redirecciones. Si ambas fallan, conserva el token en Keychain y
+no abre otra sesión, incluso si el JWT indica vencimiento.
+
 ---
 
 ## 3. Endpoints Complementarios (`mi-telcel.smapps.mx` con `MTL_TOKEN`)

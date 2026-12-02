@@ -8,7 +8,7 @@
  */
 
 const KEYCHAIN_KEYS = {
-  "Mi Telcel": ["TELCEL_PASS", "TELCEL_PHONE"],
+  "Mi Telcel": ["TELCEL_PASS", "TELCEL_PHONE", "TELCEL_V2_PENDING_SSO", "TELCEL_V2_PENDING_B2F"],
   "Mi Bait": ["BAIT_PHONE"],
   "Mi Movistar": ["MOVISTAR_PID", "MOVISTAR_GUARD_KEY"],
   "Mi AT&T": ["ATT_PASS", "ATT_PHONE"]

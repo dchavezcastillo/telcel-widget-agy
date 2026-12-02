@@ -787,5 +787,62 @@
       "path": "miPlanResponse.circuloAzul.modal.type",
       "type": "string"
     }
-  ]
+  ],
+  "network_diagnostics": {
+    "mode": "network_only",
+    "public_source": "https://www.mitelcel.com/assets/index-B5fRtyQ3.js",
+    "published_sso_userinfo_path": "/oid-authorize-prod/userinfo",
+    "published_revoke_url": "https://www.mitelcel.com/oid-authorize-prod/revoke",
+    "request_fields": [
+      "token",
+      "token_type"
+    ],
+    "account_authenticated": false,
+    "checks": [
+      {
+        "http": "405",
+        "content_type": "text/html",
+        "tls_verify": 0,
+        "connect_seconds": 0.036005,
+        "total_seconds": 0.256849,
+        "url": "https://www.mitelcel.com/login",
+        "method": "OPTIONS",
+        "response_kind": "text",
+        "curl_exit": 0
+      },
+      {
+        "http": "200",
+        "content_type": "text/html; charset=UTF-8",
+        "tls_verify": 0,
+        "connect_seconds": 0.016798,
+        "total_seconds": 0.053471,
+        "url": "https://mi-telcel.smapps.mx/",
+        "method": "OPTIONS",
+        "response_kind": "text",
+        "curl_exit": 0
+      },
+      {
+        "http": "000",
+        "content_type": "",
+        "tls_verify": 0,
+        "connect_seconds": 0.0,
+        "total_seconds": 1.020303,
+        "url": "https://dev.smapps.mx:9000/sso/revoke",
+        "method": "OPTIONS",
+        "response_kind": "empty",
+        "curl_exit": 7
+      },
+      {
+        "http": "200",
+        "content_type": "application/json",
+        "tls_verify": 0,
+        "connect_seconds": 0.036064,
+        "total_seconds": 0.247992,
+        "url": "https://www.mitelcel.com/oid-authorize-prod/revoke",
+        "method": "POST",
+        "response_kind": "object",
+        "curl_exit": 0
+      }
+    ]
+  }
 }
