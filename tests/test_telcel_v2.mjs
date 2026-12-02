@@ -85,10 +85,14 @@ export async function testTelcelV2(fixtures) {
     }
     if (isRevoke(req)) {
       onRevoke?.();
-      if (req.url === legacyRevokeURL && ["legacyRevokeNetwork", "officialRevokeHTML", "officialRevokeRedirect", "officialRevokeRejectJSON", "officialRevoke401"].includes(failure)) {
+      if (req.url === legacyRevokeURL && ["legacyRevokeNetwork", "officialRevokeHTML", "officialRevokeRedirect", "officialRevokeRejectJSON", "officialRevoke401", "officialSessionNotFound", "officialOldSessionNotFound"].includes(failure)) {
         const error = new Error("unsafe URL and token"); error.code = "ECONNREFUSED"; throw error;
       }
       if (req.url === officialRevokeURL) {
+        if (failure === "officialSessionNotFound" || (failure === "officialOldSessionNotFound"
+          && req.body !== `token=${encodeURIComponent(ssoToken)}&token_type=revoke`)) {
+          return { text: JSON.stringify({ error: "provider_specific_error", error_description: "Session Not Found" }), headers: { "Content-Type": "application/json" } };
+        }
         if (failure === "officialRevokeHTML") return { text: "<!DOCTYPE html><html>login</html>", headers: { "Content-Type": "text/html" } };
         if (failure === "officialRevokeRedirect") return { statusCode: 302, location: "https://other.example/login" };
         if (failure === "officialRevokeRejectJSON") return { text: '{"error":"access_denied"}' };
@@ -172,6 +176,38 @@ export async function testTelcelV2(fixtures) {
     } }) };
     assert.equal(v2.tokenExpiresAt(expiresSoon), expiration * 1000);
     if (savedData === undefined) delete globalThis.Data; else globalThis.Data = savedData;
+
+    // La respuesta pública real es JSON con error_description=Session Not Found.
+    // Solo el proxy oficial y HTTP 200 confirman que esa sesión ya está inactiva.
+    const revokeResponse = (body, status = 200, contentType = "application/json") => ({
+      status, text: typeof body === "string" ? body : JSON.stringify(body), headers: { "Content-Type": contentType }
+    });
+    const missingSession = { error: "provider_specific_error", error_description: "Session Not Found" };
+    assert.equal(v2.validateRevokeResponse(revokeResponse(missingSession), true), "already_inactive");
+    assert.equal(v2.validateRevokeResponse(revokeResponse({ ...missingSession, error_description: " session not found. " }), true), "already_inactive");
+    for (const inactiveCode of ["invalid_token", "expired_token", "token_expired", "token_revoked", "invalid_access_token", "session_not_found", "SessionNotFound"]) {
+      assert.equal(v2.validateRevokeResponse(revokeResponse({ error: inactiveCode }), true), "already_inactive");
+    }
+    assert.equal(v2.validateRevokeResponse(revokeResponse('\uFEFF' + JSON.stringify(missingSession)), true), "already_inactive");
+    assert.equal(v2.validateRevokeResponse(revokeResponse(missingSession, 200, "text/html"), true), "already_inactive");
+    assert.equal(v2.validateRevokeResponse(revokeResponse("", 204), true), "revoked");
+    assert.equal(v2.validateRevokeResponse(revokeResponse("ok", 200, "text/plain"), true), "revoked");
+    assert.equal(v2.validateRevokeResponse(revokeResponse({ success: true }), true), "revoked");
+    for (const ack of [true, null, '"ok"']) assert.equal(v2.validateRevokeResponse(revokeResponse(ack), true), "revoked");
+    assert.throws(() => v2.validateRevokeResponse(revokeResponse(missingSession), false), e => e.code === "revocation");
+    assert.throws(() => v2.validateRevokeResponse(revokeResponse(missingSession, 401), true), e => e.status === 401);
+    for (const refusal of ["invalid_request", "invalid_client", "invalid_grant", "access_denied", "unauthorized", "missing_token", "unsupported_token_type"]) {
+      assert.throws(() => v2.validateRevokeResponse(revokeResponse({ ...missingSession, error: refusal }), true),
+        e => e.code === "revocation" && e.providerCode === refusal && e.status === 200);
+    }
+    assert.throws(() => v2.validateRevokeResponse(revokeResponse({ ...missingSession, error: "AccessDenied" }), true),
+      e => e.providerCode === "access_denied");
+    const sensitiveBody = { error: "unsafe_echoed_token", error_description: "unsafe_phone_and_token_must_never_be_copied" };
+    assert.throws(() => v2.validateRevokeResponse(revokeResponse(sensitiveBody), true),
+      e => e.code === "revocation" && e.providerCode === "unrecognized_json" && !e.message.includes("unsafe_"));
+    for (const unexpected of ["{invalid", "[]", "false", '{"success":false}', '<!doctype html><html>login</html>']) {
+      assert.throws(() => v2.validateRevokeResponse(revokeResponse(unexpected), true), e => e.code === "revocation" && e.status === 200);
+    }
 
     // El error de la captura era genérico: distinguir qué campo falló sin contactar Telcel.
     for (const [creds, code] of [
@@ -565,6 +601,15 @@ export async function testTelcelV2(fixtures) {
       assert(!calls.some(r => r.allowInsecureRequest));
     }
 
+    reset(); failure = "officialSessionNotFound";
+    await v2.fetchTelcelData(undefined, { now });
+    assert.equal(state().cleanupPending, false);
+    assert.equal(state().paused, false);
+    assert.equal(state().lastCleanupOutcome, "already_inactive");
+    assert.equal(state().lastCleanupError, null);
+    assert.equal(keys.has(v2.CONFIG.pendingSSOKey), false);
+    assert.equal(keys.has(v2.CONFIG.pendingB2FKey), false);
+
     // Las dos rutas comparten ocho segundos; el proxy recibe solo el tiempo
     // que queda después del intento heredado y el cuerpo conserva su encoding.
     reset(); failure = "legacyRevokeNetwork";
@@ -902,6 +947,55 @@ export async function testTelcelV2(fixtures) {
     await v2.main();
     assert.equal(calls.length, afterPlayRecovery);
 
+    // Reproduce la captura de 2.4.3: una pausa de servicio por «formato» y 30
+    // minutos pendientes. Confirmar Session Not Found antes de un único login,
+    // conservando credenciales y sin volver a presentar el formulario.
+    reset(); failure = "revoke";
+    globalThis.Alert = OriginalAlert;
+    globalThis.config = { runsInApp: true, runsInWidget: false };
+    const beforeBadFormat = new Date(Date.now() - 12 * 3600000);
+    ssoToken = "old_opaque_session";
+    await v2.fetchTelcelData(undefined, { now: beforeBadFormat });
+    const paused243 = v2.loadState();
+    Object.assign(paused243, { paused: true, pauseReason: "service", cleanupPending: true, revokeRouteVersion: 1,
+      lastAttemptAt: Date.now(), lastCleanupAttemptAt: Date.now(), nextAllowedAt: Date.now() + 30 * 60000,
+      lastCleanupError: { code: "format", stage: "Cierre SSO", status: 0, at: Date.now() },
+      message: "Cierre SSO: El servicio devolvió un formato inesperado. No se confirmó el cierre SSO." });
+    v2.saveState(paused243);
+    assert.equal(v2.loadState().paused, false);
+    const after243RequestCount = calls.length;
+    const formsBefore243 = forms.length;
+    ssoToken = "fresh_session_after_missing";
+    failure = "officialOldSessionNotFound";
+    usagePayload = fixtures[1];
+    await v2.main();
+    const recovery244 = calls.slice(after243RequestCount);
+    const confirmOldSession = recovery244.findIndex(r => r.url === officialRevokeURL && r.body.includes("old_opaque_session"));
+    const freshLogin = recovery244.findIndex(r => r.url.includes("/authorize?"));
+    assert(confirmOldSession >= 0 && confirmOldSession < freshLogin);
+    assert.equal(calls.filter(r => r.url.includes("/authorize?")).length, 2);
+    assert.equal(forms.length, formsBefore243);
+    assert.equal(keys.get("TELCEL_PHONE"), phone);
+    assert.equal(keys.get("TELCEL_PASS"), password);
+    assert.equal(state().paused, false);
+    assert.equal(state().cleanupPending, false);
+    assert.equal(state().lastCleanupOutcome, "revoked");
+    assert.equal(state().lastCleanupError, null);
+    assert(state().lastSuccessAt > beforeBadFormat.getTime() + 11 * 3600000);
+    const after244Recovery = calls.length;
+    await v2.main();
+    assert.equal(calls.length, after244Recovery);
+
+    // La migración nunca levanta pausas de credenciales, almacenamiento o HTTP
+    // ni errores de formato que pertenezcan a otra etapa.
+    for (const [pauseReason, code, stage, status] of [["access", "format", "Cierre SSO", 0],
+      ["storage", "format", "Cierre SSO", 0], ["service", "http", "Cierre SSO", 401],
+      ["service", "http", "Cierre SSO", 403], ["service", "format", "Intercambio B2F", 0]]) {
+      reset();
+      v2.saveState({ ...paused243, pauseReason, lastCleanupError: { code, stage, status } });
+      assert.equal(v2.loadState().paused, true);
+    }
+
     // Atajos y Siri nunca presentan formularios, diálogos ni previsualizaciones,
     // incluso sin configuración, durante un error o al estar el acceso pausado.
     let shortcutOutput;
@@ -1226,7 +1320,7 @@ export async function testTelcelV2(fixtures) {
     assert(v2.loadCache());
     assert.equal(scheduled.length, 0);
     console.log("✅ Alertas Telcel: umbrales, caché, ciclos, 24 h, permisos y revocación previa sin red.");
-    console.log("✅ Telcel v2: proxy oficial de revocación, puerto 9000 caído, recuperación tras 11 h, TLS, presupuesto y Atajos sin red.");
+    console.log("✅ Telcel v2: Session Not Found, recuperación de pausa 2.4.3, errores OAuth seguros, proxy, TLS y Atajos sin red.");
   } finally {
     for (const [key, value] of originals) {
       if (value === undefined) delete globalThis[key]; else globalThis[key] = value;

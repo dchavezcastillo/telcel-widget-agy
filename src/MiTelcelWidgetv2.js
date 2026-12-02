@@ -3,7 +3,7 @@
 // icon-color: light-green; icon-glyph: signal;
 
 /**
- * MiTelcelWidgetv2 2.4.3 — autónomo para Scriptable, sin dependencias.
+ * MiTelcelWidgetv2 2.4.4 — autónomo para Scriptable, sin dependencias.
  * Credenciales solo en Keychain. Nunca registra respuestas, teléfonos o tokens.
  * Un login por consulta; sin fallback automático entre métodos de acceso.
  * Consumo cada 3 h según iOS; recuperación del cierre SSO sin otro login.
@@ -18,7 +18,7 @@ const CONFIG = {
   requestBudgetSeconds: 24, // Reservar tiempo para el cierre antes de iniciar otra petición.
   foregroundRequestBudgetSeconds: 60, // Play dispone de más tiempo que la extensión del widget.
   foregroundRevokeTimeoutSeconds: 12,
-  revokeRouteVersion: 1, // Recuperar una vez los cierres pendientes de la ruta antigua.
+  revokeRouteVersion: 2, // Recuperar también las pausas locales por «Session Not Found».
   pendingSSOKey: "TELCEL_V2_PENDING_SSO", // Token pendiente SOLO en Keychain, nunca en archivos.
   pendingB2FKey: "TELCEL_V2_PENDING_B2F", // Consumo de la misma sesión mientras su cierre está pendiente.
   usageAlertsEnabled: true,
@@ -48,11 +48,12 @@ const retryInterval = () => minutes(Math.max(15, Number(CONFIG.retryMinutes) || 
 const cooldownInterval = () => minutes(Math.max(30, Number(CONFIG.cooldownMinutes) || 30));
 
 class TelcelError extends Error {
-  constructor(code, stage, status = 0, reason = "") {
+  constructor(code, stage, status = 0, reason = "", providerCode = "") {
     const descriptions = {
       http: `El servicio rechazó la solicitud${status ? ` (HTTP ${status})` : ""}.`,
       network: "No se completó la conexión. No se reintentó el acceso.",
       format: "El servicio devolvió un formato inesperado.",
+      revocation: `El servicio no confirmó el cierre${status ? ` (HTTP ${status})` : ""}.`,
       login: "No se recibió una sesión válida; puede ser rechazo del acceso o protección del portal.",
       redirect: "El portal no entregó el código de acceso OIDC. No confirma una contraseña incorrecta.",
       token: "No se recibió el token de consumo. Revisa la compatibilidad del servicio.",
@@ -69,11 +70,19 @@ class TelcelError extends Error {
     };
     const networkReasons = { timeout: "Tiempo de espera agotado.", tls: "No se pudo validar la conexión segura.",
       dns: "No se pudo resolver el servidor.", offline: "El dispositivo no tiene conexión disponible." };
-    super(`${stage}: ${descriptions[code] || descriptions.format}${code === "network" && networkReasons[reason] ? ` ${networkReasons[reason]}` : ""}`);
+    const providerReasons = { invalid_request: "Solicitud de cierre inválida.", invalid_client: "El servicio rechazó el cliente de cierre.",
+      access_denied: "El servicio rechazó la revocación.", unauthorized: "Revocación no autorizada.", missing_token: "El servicio no recibió el token.",
+      invalid_grant: "El servicio rechazó la concesión de acceso.",
+      unsupported_token_type: "El servicio no admite ese tipo de token.", unrecognized_json: "Respuesta JSON sin confirmación de cierre.",
+      invalid_json: "La respuesta JSON no es válida.", html_response: "Se recibió una página HTML.", unrecognized_response: "Respuesta de cierre no reconocida." };
+    const safeProviderCode = code === "revocation" ? (Object.prototype.hasOwnProperty.call(providerReasons, providerCode)
+      ? providerCode : "unrecognized_response") : "";
+    super(`${stage}: ${descriptions[code] || descriptions.format}${code === "network" && networkReasons[reason] ? ` ${networkReasons[reason]}` : ""}${safeProviderCode ? ` ${providerReasons[safeProviderCode]} [${safeProviderCode}]` : ""}`);
     this.code = code;
     this.stage = stage;
     this.status = status;
     this.reason = reason;
+    this.providerCode = safeProviderCode;
   }
 }
 
@@ -109,6 +118,16 @@ function loadState(now = new Date()) {
       s.paused = false;
       s.retryPending = true;
       s.message = "La consulta anterior quedó pendiente. Se reintentará automáticamente con las credenciales guardadas.";
+    }
+    // 2.4.3 clasificaba cualquier JSON con `error` como formato inesperado,
+    // incluso «Session Not Found». Recuperar una vez SOLO esa pausa local;
+    // volver a consultar el servidor antes de borrar tokens o abrir sesión.
+    if (s.configured && s.paused && s.cleanupPending && s.pauseReason === "service"
+      && s.lastCleanupError?.code === "format" && s.lastCleanupError.stage === "Cierre SSO"
+      && s.revokeRouteVersion !== CONFIG.revokeRouteVersion) {
+      s.paused = false;
+      s.pauseReason = "";
+      s.message = "Se revisará de nuevo la respuesta de cierre con la versión actual.";
     }
     // Anclar el plazo al intento real: leer caché nunca desplaza otras tres horas
     // la consulta. Funciona también si se interrumpió el primer intento.
@@ -293,7 +312,7 @@ function canRefreshManually(state, now) {
 }
 function errorInfo(err, now) {
   return { code: err.code, stage: err.stage, status: err.status || 0,
-    reason: err.reason || "", at: now.getTime() };
+    reason: err.reason || "", providerCode: err.providerCode || "", at: now.getTime() };
 }
 
 /** HTTP sin reintentos. Los errores solo incluyen etapa y estado, nunca cuerpo o URL. */
@@ -455,28 +474,50 @@ async function loginTelcelSSO(phone, password, timeout = () => CONFIG.timeoutSec
   return token;
 }
 
+function validateRevokeResponse(response, official = false) {
+  const status = response.status;
+  if (status < 200 || status >= 300) throw new TelcelError("http", "Cierre SSO", status);
+  const text = String(response.text || "").trim(); // Incluye BOM UTF-8 de algunos proxies.
+  if (!text) return "revoked";
+  const reject = (reason, providerCode) => { throw new TelcelError("revocation", "Cierre SSO", status, reason, providerCode); };
+  const json = /^[\[{]/.test(text) || /(?:application|text)\/json/i.test(header(response.headers || {}, "content-type"));
+  if (json) {
+    let body;
+    try { body = JSON.parse(text); } catch (_) { return reject("json", "invalid_json"); }
+    if (body === true || body === null || (typeof body === "string" && /^(?:ok|success)$/i.test(body.trim()))) return "revoked";
+    if (!body || typeof body !== "object" || Array.isArray(body)) return reject("json", "unrecognized_json");
+    const rawCode = typeof body.error === "string" ? body.error : typeof body.error?.code === "string" ? body.error.code : "";
+    const code = rawCode.trim().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[\s-]+/g, "_");
+    const refusals = ["invalid_request", "invalid_client", "invalid_grant", "access_denied", "unauthorized", "missing_token", "unsupported_token_type"];
+    const inactive = ["invalid_token", "expired_token", "token_expired", "token_revoked", "invalid_access_token", "session_not_found"].includes(code)
+      || (typeof body.error_description === "string" && /^session\s+not\s+found[.!]?$/i.test(body.error_description.trim()));
+    // El proxy oficial responde HTTP 200 + «Session Not Found» si la sesión ya
+    // no existe. Es un resultado idempotente de cierre (RFC 7009 §2.2), no un
+    // rechazo del acceso. Un error de cliente/solicitud siempre conserva la pausa.
+    if (official && status === 200 && inactive && !refusals.includes(code)) return "already_inactive";
+    if (body.error || body.success === false) return reject("json", refusals.includes(code) ? code : "unrecognized_json");
+    return "revoked";
+  }
+  if (/text\/html/i.test(header(response.headers || {}, "content-type"))
+    || /^\s*(?:<!doctype|<html)/i.test(text)) return reject("html", "html_response");
+  if (/^(?:ok|true|success)$/i.test(text)) return "revoked";
+  return reject("text", "unrecognized_response");
+}
+
 async function revokeSSO(token, timeout = CONFIG.revokeTimeoutSeconds) {
   const deadline = Date.now() + timeout * 1000;
   const post = async (url, remaining) => {
     const response = await requestText(url, "POST", {
       "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": UA
     }, `token=${encodeURIComponent(token)}&token_type=revoke`, "Cierre SSO", "manual", remaining);
-    if (response.status >= 300) throw new TelcelError("http", "Cierre SSO", response.status);
-    // Una página de login o el HTML de la SPA no confirman una revocación.
-    if (/text\/html/i.test(header(response.headers, "content-type"))
-      || /^\s*(?:<!doctype|<html)/i.test(response.text)) throw new TelcelError("format", "Cierre SSO");
-    if (/^\s*\{/.test(response.text)) {
-      let body;
-      try { body = JSON.parse(response.text); } catch (_) { throw new TelcelError("format", "Cierre SSO"); }
-      if (body.error || body.success === false) throw new TelcelError("format", "Cierre SSO");
-    }
+    return validateRevokeResponse(response, url === "https://www.mitelcel.com/oid-authorize-prod/revoke");
   };
   try {
     // Mantener el cierre obligatorio de la ruta heredada, acotando su espera
     // para reservar tiempo al proxy que publica actualmente el portal.
-    await post("https://dev.smapps.mx:9000/sso/revoke", Math.min(2, timeout / 3));
+    return await post("https://dev.smapps.mx:9000/sso/revoke", Math.min(2, timeout / 3));
   } catch (err) {
-    const unavailable = err.code === "network" || err.code === "format"
+    const unavailable = err.code === "network" || err.code === "format" || err.code === "revocation"
       || (err.code === "http" && (err.status >= 500 || [404, 405].includes(err.status)));
     if (!unavailable) throw err;
     const remaining = (deadline - Date.now()) / 1000;
@@ -484,7 +525,7 @@ async function revokeSSO(token, timeout = CONFIG.revokeTimeoutSeconds) {
     // Fuente: SSO_USERINFO_URL=/oid-authorize-prod/userinfo y Uf.revokeUrl()
     // en el bundle público de www.mitelcel.com. Mismo cuerpo, TLS verificado;
     // sin otro login, redirecciones ni credenciales adicionales.
-    await post("https://www.mitelcel.com/oid-authorize-prod/revoke", remaining);
+    return await post("https://www.mitelcel.com/oid-authorize-prod/revoke", remaining);
   }
 }
 
@@ -508,8 +549,9 @@ function pendingB2F(sso) {
 
 async function finishSSO(token, now, attemptId, timeout = CONFIG.revokeTimeoutSeconds) {
   let failure = null;
+  let outcome = "unconfirmed";
   try {
-    await revokeSSO(token, timeout);
+    outcome = await revokeSSO(token, timeout);
     // Una ejecución antigua nunca elimina la sesión de una ejecución nueva.
     if (pendingSSO() === token) {
       if (Keychain.contains(CONFIG.pendingB2FKey)) Keychain.remove(CONFIG.pendingB2FKey);
@@ -521,14 +563,16 @@ async function finishSSO(token, now, attemptId, timeout = CONFIG.revokeTimeoutSe
   const state = loadState(now);
   if (state.attemptId === attemptId) {
     state.cleanupPending = Boolean(failure);
+    state.lastCleanupOutcome = failure ? "unconfirmed" : outcome;
     state.lastCleanupError = failure ? errorInfo(failure, now) : null;
+    if (!failure) state.pendingSSOExpiresAt = null;
     state.lastCleanupAttemptAt = now.getTime();
     if (failure) {
       state.paused = !(failure.code === "network" || (failure.code === "http" && failure.status >= 500));
       state.pauseReason = state.paused ? "service" : "";
       const fresh = state.lastSuccessAt >= state.lastAttemptAt;
       state.message = `${fresh ? "Consumo actualizado. " : ""}${failure.message} ${state.paused
-        ? "No se confirmó el cierre SSO. Revisa el acceso en Scriptable."
+        ? "No se confirmó el cierre SSO. Abre Scriptable para revisar el error del servicio."
         : `Cierre SSO pendiente; se reintentará sin iniciar otra sesión en ${retryInterval() / minutes(1)} minutos.`}`;
       state.nextAllowedAt = now.getTime() + (state.paused ? cooldownInterval() : retryInterval());
     }
@@ -718,7 +762,7 @@ function credentialFormHTML() {
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
-<title>Mi Telcel v2.4.3</title>
+<title>Mi Telcel v2.4.4</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:17px -apple-system,system-ui,sans-serif;padding:28px 20px}
 main{max-width:440px;margin:auto}h1{font-size:26px;margin:0 0 12px}p{color:#b8b8c0;line-height:1.45}label{display:block;font-weight:600;margin:24px 0 8px}
@@ -726,7 +770,7 @@ input{width:100%;padding:15px;border:1px solid #555;border-radius:12px;backgroun
 button{width:100%;margin-top:24px;padding:15px;border:0;border-radius:12px;background:#32d74b;color:#111;font:600 17px -apple-system,system-ui,sans-serif}
 button.secondary{margin-top:10px;background:#242428;color:#fff}#error{color:#ffd60a;min-height:24px}#ready{padding:12px 0}#ready p{color:#fff}
 </style></head><body><main>
-<h1>Configurar Mi Telcel v2.4.3</h1>
+<h1>Configurar Mi Telcel v2.4.4</h1>
 <p>Tu cuenta debe estar desbloqueada y los widgets Telcel anteriores desactivados.</p>
 <form id="form" novalidate autocomplete="off">
 <label for="phone">Número Telcel</label>
@@ -879,12 +923,13 @@ async function main() {
       // Publicar el resultado y el próximo plazo ANTES de esperar un menú.
       Script.setWidget(createWidget(data || loadCache(), state));
       const alert = new Alert();
-      alert.title = "Mi Telcel v2.4.3";
+      alert.title = "Mi Telcel v2.4.4";
       const wait = Math.max(0, Math.ceil((state.nextAllowedAt - Date.now()) / 60000));
       const hours = refreshInterval() / minutes(60);
       const stamp = at => Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString("es-MX", {
         day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "sin registro";
-      alert.message = `${state.message || `Consumo cada ${hours} horas con tus credenciales guardadas; iOS puede retrasarlo.`}${wait ? ` Próxima tarea automática en ${wait} min.` : ""}\n\nÚltimo consumo: ${stamp(state.lastSuccessAt)}\nEjecución del widget: ${stamp(state.lastWidgetRunAt)}\nEjecución de Atajos: ${stamp(state.lastShortcutRunAt)}`;
+      alert.message = `${state.message || `Consumo cada ${hours} horas con tus credenciales guardadas; iOS puede retrasarlo.`}${wait ? state.paused
+        ? ` Podrás reintentar manualmente en ${wait} min.` : ` Próxima tarea automática en ${wait} min.` : ""}\n\nÚltimo consumo: ${stamp(state.lastSuccessAt)}\nEjecución del widget: ${stamp(state.lastWidgetRunAt)}\nEjecución de Atajos: ${stamp(state.lastShortcutRunAt)}`;
       alert.addAction(data && !data.fromCache ? "Ver gráfica actualizada" : "Ver gráfica guardada");
       const actions = ["view"];
       if (canRefreshManually(state, new Date())) {
@@ -1402,6 +1447,7 @@ if (typeof module !== "undefined") {
     createWidget, loadCache, loadState, saveState, assertCanAttempt,
     validateTelcelCredentials, configureCredentials, readCredentialForm, credentialFormHTML, withFormTimeout, requestText, loginTelcelSSO,
     tokenExpiresAt, canRenewExpiredSSO, canRefreshManually,
+    validateRevokeResponse,
     extractMtlBasic, resolveAsset, fetchDynamicMtlBasic, usageAlertRisk,
     notifyUsageRisk, sendTestUsageNotification };
 }

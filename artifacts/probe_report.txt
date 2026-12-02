@@ -18,11 +18,11 @@ Plan: Telcel Libre 5 | Fecha de corte: 28 de noviembre | Vigencia: Faltan 21 dí
 
 === Diagnóstico público de red Mi Telcel ===
 Sin credenciales, cookies, cuerpos de respuesta ni inicio de sesión.
-OPTIONS https://www.mitelcel.com/login | HTTP 405 | curl_exit=0 | TLS_verify=0 | respuesta=text | tiempo=0.256849s
-OPTIONS https://mi-telcel.smapps.mx/ | HTTP 200 | curl_exit=0 | TLS_verify=0 | respuesta=text | tiempo=0.053471s
-OPTIONS https://dev.smapps.mx:9000/sso/revoke | HTTP 000 | curl_exit=7 | TLS_verify=0 | respuesta=empty | tiempo=1.020303s
-POST https://www.mitelcel.com/oid-authorize-prod/revoke | HTTP 200 | curl_exit=0 | TLS_verify=0 | respuesta=object | tiempo=0.247992s
+OPTIONS https://www.mitelcel.com/login | HTTP 405 | curl_exit=0 | TLS_verify=0 | respuesta=text | campos= | oauth= | error_publico= | detalle_publico= | tiempo=0.215700s
+OPTIONS https://mi-telcel.smapps.mx/ | HTTP 200 | curl_exit=0 | TLS_verify=0 | respuesta=text | campos= | oauth= | error_publico= | detalle_publico= | tiempo=0.067632s
+OPTIONS https://dev.smapps.mx:9000/sso/revoke | HTTP 000 | curl_exit=7 | TLS_verify=0 | respuesta=empty | campos= | oauth= | error_publico= | detalle_publico= | tiempo=1.033691s
+POST https://www.mitelcel.com/oid-authorize-prod/revoke | HTTP 200 | curl_exit=0 | TLS_verify=0 | respuesta=object | campos=error,error_description | oauth= | error_publico= | detalle_publico=Session Not Found | tiempo=0.238370s
 curl_exit: 0=transporte completado, 5/6=DNS, 7=conexión, 28=timeout, 35=TLS, 60=certificado.
-Ruta publicada por el portal: POST https://www.mitelcel.com/oid-authorize-prod/revoke
-Fuente pública: https://www.mitelcel.com/assets/index-B5fRtyQ3.js
-Esta comprobación no autenticó una cuenta ni usó tokens de usuario.
+Resultado público del proxy: HTTP 200 con error_description=Session Not Found; sesión inexistente.
+La 2.4.4 reconoce ese resultado como already_inactive y no registra respuestas de cuentas.
+No se autenticó una cuenta ni se usaron tokens de usuario.

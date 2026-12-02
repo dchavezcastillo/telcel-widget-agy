@@ -176,6 +176,16 @@ cuenta real. La v2 comparte el presupuesto de cierre entre ambas rutas, conserva
 TLS y no sigue redirecciones. Si ambas fallan, conserva el token en Keychain y
 no abre otra sesión, incluso si el JWT indica vencimiento.
 
+El proxy devuelve HTTP 200 con campos `error` y `error_description` cuando no
+encuentra una sesión; la descripción observada con token vacío es
+`Session Not Found`. Desde 2.4.4, ese resultado del proxy y los códigos explícitos
+de token inválido/vencido se interpretan como sesión ya inactiva. Esto permite
+cerrar el estado pendiente antes de otro login, en consonancia con la revocación
+idempotente de [RFC 7009 §2.2](https://www.rfc-editor.org/rfc/rfc7009#section-2.2).
+Un HTTP 200 con `invalid_request`, `invalid_client`, `access_denied` u otro rechazo
+no confirma el cierre. Solo se guardan HTTP, tipo de respuesta y códigos de una
+lista permitida; nunca mensajes de cuenta, teléfonos, tokens ni URLs de errores.
+
 ---
 
 ## 3. Endpoints Complementarios (`mi-telcel.smapps.mx` con `MTL_TOKEN`)

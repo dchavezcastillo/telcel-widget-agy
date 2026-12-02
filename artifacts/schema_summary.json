@@ -803,30 +803,32 @@
         "http": "405",
         "content_type": "text/html",
         "tls_verify": 0,
-        "connect_seconds": 0.036005,
-        "total_seconds": 0.256849,
+        "connect_seconds": 0.056311,
+        "total_seconds": 0.2157,
         "url": "https://www.mitelcel.com/login",
         "method": "OPTIONS",
         "response_kind": "text",
-        "curl_exit": 0
+        "curl_exit": 0,
+        "utf8_bom": false
       },
       {
         "http": "200",
         "content_type": "text/html; charset=UTF-8",
         "tls_verify": 0,
-        "connect_seconds": 0.016798,
-        "total_seconds": 0.053471,
+        "connect_seconds": 0.027811,
+        "total_seconds": 0.067632,
         "url": "https://mi-telcel.smapps.mx/",
         "method": "OPTIONS",
         "response_kind": "text",
-        "curl_exit": 0
+        "curl_exit": 0,
+        "utf8_bom": false
       },
       {
         "http": "000",
         "content_type": "",
         "tls_verify": 0,
         "connect_seconds": 0.0,
-        "total_seconds": 1.020303,
+        "total_seconds": 1.033691,
         "url": "https://dev.smapps.mx:9000/sso/revoke",
         "method": "OPTIONS",
         "response_kind": "empty",
@@ -836,13 +838,34 @@
         "http": "200",
         "content_type": "application/json",
         "tls_verify": 0,
-        "connect_seconds": 0.036064,
-        "total_seconds": 0.247992,
+        "connect_seconds": 0.038112,
+        "total_seconds": 0.23837,
         "url": "https://www.mitelcel.com/oid-authorize-prod/revoke",
         "method": "POST",
         "response_kind": "object",
-        "curl_exit": 0
+        "curl_exit": 0,
+        "response_fields": [
+          "error",
+          "error_description"
+        ],
+        "oauth_codes": [],
+        "error_present": true,
+        "error_value_type": "string",
+        "public_error_identifier": null,
+        "public_error_description": "Session Not Found",
+        "public_session_state": "already_inactive",
+        "error_fields": [],
+        "success": null,
+        "utf8_bom": false
       }
-    ]
+    ],
+    "revocation_response_handling": {
+      "http": 200,
+      "observed_public_error_description": "Session Not Found",
+      "classification": "already_inactive",
+      "observed_with_empty_token": true,
+      "account_authenticated": false,
+      "reference": "https://www.rfc-editor.org/rfc/rfc7009#section-2.2"
+    }
   }
 }

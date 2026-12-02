@@ -12,6 +12,14 @@ OPTIONS públicas; la ruta oficial de revocación se comprueba con POST y token
 vacío, sin token de cuenta. Revisa únicamente `artifacts/probe_report.txt` y
 `artifacts/schema_summary.json`. Un HTTP 401/404/405 confirma conectividad; un
 `curl_exit` distinto de cero identifica un fallo anterior a una respuesta HTTP.
+El informe incluye únicamente nombres de campos JSON y códigos OAuth de una
+lista permitida, sin cuerpos de respuesta ni mensajes que puedan contener tokens.
+Como este modo envía un token vacío, puede incluir el identificador de error
+público y una descripción que cumpla el filtro de caracteres sin datos variables;
+no uses esos campos para registrar respuestas de una cuenta autenticada.
+Un HTTP 200 puede incluir un error del proveedor: comprueba su significado.
+En el proxy oficial, `Session Not Found` identifica una sesión ya inexistente;
+no equivale a `invalid_request`, `invalid_client` o `access_denied`.
 
 Para localizar las rutas de cierre publicadas por el portal, usa
 `zsh .agents/skills/telcel-api-probe/scripts/probe_telcel.sh --public-config`.

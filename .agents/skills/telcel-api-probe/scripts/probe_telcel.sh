@@ -34,11 +34,30 @@ if [[ "${1:-}" == "--network-only" ]]; then
         --output "$NETWORK_TMP/body-$index" --write-out '{"http":"%{http_code}","content_type":"%{content_type}","tls_verify":%{ssl_verify_result},"connect_seconds":%{time_connect},"total_seconds":%{time_total}}' \
         "${NETWORK_URLS[$index]}" > "$NETWORK_TMP/$index.json" || curl_code=$?
       body_kind=empty
+      body_meta='{}'
       if [[ -s "$NETWORK_TMP/body-$index" ]]; then
         body_kind="$(jq -Rrs 'try (fromjson | type) catch (if test("(?i)^\\s*(<!doctype|<html)") then "html" else "text" end)' "$NETWORK_TMP/body-$index")"
+        body_meta="$(jq -Rsc '
+          startswith("\uFEFF") as $bom
+          | (try (ltrimstr("\uFEFF") | fromjson | if type == "object" then {
+              response_fields: (keys | map(select(test("^[A-Za-z_][A-Za-z0-9_-]{0,39}$"))) | .[0:16]),
+              oauth_codes: ([.. | strings | select(test("^(invalid_token|invalid_request|expired_token|token_expired|token_revoked|invalid_access_token|missing_token|unauthorized|access_denied|invalid_grant|invalid_client|unsupported_token_type)$"))] | unique),
+              error_present: has("error"), error_value_type: (.error | type),
+              public_error_identifier: (if (.error | type) == "string" and (.error | test("^[A-Za-z_0-9]{1,64}$")) then .error else null end),
+              public_error_description: (if (.error_description | type) == "string"
+                and (.error_description | test("^[A-Za-z .,;:()!?-]{1,180}$"))
+                and (.error_description | test(" "))
+                and ([.error_description | scan("[A-Za-z]+") | length] | all(. <= 32))
+                then .error_description else null end),
+              public_session_state: (if (.error_description | type) == "string"
+                and (.error_description | test("(?i)^\\s*session\\s+not\\s+found[.!]?\\s*$"))
+                then "already_inactive" else "unconfirmed" end),
+              error_fields: (if (.error | type) == "object" then .error | keys | map(select(test("^[A-Za-z_][A-Za-z0-9_-]{0,39}$"))) | .[0:16] else [] end),
+              success: (if has("success") and (.success | type) == "boolean" then .success else null end)
+            } else {} end) catch {}) + {utf8_bom: $bom}' "$NETWORK_TMP/body-$index")"
       fi
-      jq --arg url "${NETWORK_URLS[$index]}" --arg method "$network_method" --arg body_kind "$body_kind" --argjson curl_exit "$curl_code" \
-        '. + {url: $url, method: $method, response_kind: $body_kind, curl_exit: $curl_exit}' "$NETWORK_TMP/$index.json" > "$NETWORK_TMP/result-$index.json"
+      jq --arg url "${NETWORK_URLS[$index]}" --arg method "$network_method" --arg body_kind "$body_kind" --argjson body_meta "$body_meta" --argjson curl_exit "$curl_code" \
+        '. + {url: $url, method: $method, response_kind: $body_kind, curl_exit: $curl_exit} + $body_meta' "$NETWORK_TMP/$index.json" > "$NETWORK_TMP/result-$index.json"
     ) &
   done
   wait
@@ -46,7 +65,7 @@ if [[ "${1:-}" == "--network-only" ]]; then
   {
     echo "=== Diagnóstico público de red Mi Telcel ==="
     echo "Sin credenciales, cookies, cuerpos de respuesta ni inicio de sesión."
-    jq -r '.checks[] | "\(.method) \(.url) | HTTP \(.http) | curl_exit=\(.curl_exit) | TLS_verify=\(.tls_verify) | respuesta=\(.response_kind) | tiempo=\(.total_seconds)s"' "$ARTIFACTS_DIR/schema_summary.json"
+    jq -r '.checks[] | "\(.method) \(.url) | HTTP \(.http) | curl_exit=\(.curl_exit) | TLS_verify=\(.tls_verify) | respuesta=\(.response_kind) | campos=\((.response_fields // []) | join(",")) | oauth=\((.oauth_codes // []) | join(",")) | error_publico=\(.public_error_identifier // "") | detalle_publico=\(.public_error_description // "") | tiempo=\(.total_seconds)s"' "$ARTIFACTS_DIR/schema_summary.json"
     echo "curl_exit: 0=transporte completado, 5/6=DNS, 7=conexión, 28=timeout, 35=TLS, 60=certificado."
   } | tee "$REPORT_FILE"
   jq -e --argjson expected "${#NETWORK_URLS}" '.checks | length == $expected and all(.curl_exit == 0)' "$ARTIFACTS_DIR/schema_summary.json" > /dev/null || exit 3
@@ -91,12 +110,12 @@ for page in [origin + "/login", origin + "/mitelcel/login"]:
                 source = public_get(asset, 8000000)
                 result["assets"].append({"url": asset, "downloaded": True})
                 positions = set()
-                for needle in [r"SSO_USERINFO_URL", r"SMAPPS_BASE_ORIGIN", r"revokeUrl", r"/revoke", r"token_type", r"end_session_endpoint"]:
+                for needle in [r"SSO_USERINFO_URL", r"SMAPPS_BASE_ORIGIN", r"revokeUrl", r"/revoke", r"token_type", r"end_session_endpoint", r"function Et\("]:
                     for match in list(re.finditer(needle, source, flags=re.I))[:12]:
                         if any(abs(match.start() - p) < 250 for p in positions):
                             continue
                         positions.add(match.start())
-                        context = source[max(0, match.start() - 180):match.end() + 360]
+                        context = source[max(0, match.start() - 180):match.end() + (1400 if needle == r"function Et\(" else 360)]
                         # No respuestas de cuentas: solo fragmentos del bundle público.
                         context = re.sub(r'[A-Za-z0-9_+/=-]{160,}', '[long_public_literal_omitted]', context)
                         result["auth_references"].append({"asset": asset, "context": context})
