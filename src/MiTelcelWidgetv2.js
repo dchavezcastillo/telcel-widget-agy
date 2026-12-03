@@ -3,7 +3,7 @@
 // icon-color: light-green; icon-glyph: signal;
 
 /**
- * MiTelcelWidgetv2 2.4.4 — autónomo para Scriptable, sin dependencias.
+ * MiTelcelWidgetv2 2.4.8 — autónomo para Scriptable, sin dependencias.
  * Credenciales solo en Keychain. Nunca registra respuestas, teléfonos o tokens.
  * Un login por consulta; sin fallback automático entre métodos de acceso.
  * Consumo cada 3 h según iOS; recuperación del cierre SSO sin otro login.
@@ -18,7 +18,8 @@ const CONFIG = {
   requestBudgetSeconds: 24, // Reservar tiempo para el cierre antes de iniciar otra petición.
   foregroundRequestBudgetSeconds: 60, // Play dispone de más tiempo que la extensión del widget.
   foregroundRevokeTimeoutSeconds: 12,
-  revokeRouteVersion: 2, // Recuperar también las pausas locales por «Session Not Found».
+  revokeRouteVersion: 3, // Recuperar pausas locales por respuestas de cierre ambiguas.
+  oidcResponseVersion: 1, // Una recuperación del lector OIDC anterior, tras 30 min.
   pendingSSOKey: "TELCEL_V2_PENDING_SSO", // Token pendiente SOLO en Keychain, nunca en archivos.
   pendingB2FKey: "TELCEL_V2_PENDING_B2F", // Consumo de la misma sesión mientras su cierre está pendiente.
   usageAlertsEnabled: true,
@@ -35,6 +36,13 @@ const USAGE_ALERT_RULES = [
   { level: 1, usedPercent: 80, minDaysLeft: 7 }
 ];
 const UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
+// Respaldo público verificado en el portal el 3-dic-2026. El login usa la
+// configuración descubierta o su caché; esto no es una credencial de una línea.
+const PUBLIC_AUTH = {
+  basic: "bXRwc2VydmljZXM6NyQ4N3JmRnN3ZSQyMV8=",
+  oidcClientId: "31f419f6-5446-4e7e-a275-daf60f568698"
+};
+const WAVE_SDK_VERSION = "1.1.0";
 const COLORS = {
   bg: new Color("#111111", 0.9), pillBg: new Color("#242428", 0.3),
   brandGreen: new Color("#32D74B"), spentRed: new Color("#FF453A"),
@@ -70,6 +78,19 @@ class TelcelError extends Error {
     };
     const networkReasons = { timeout: "Tiempo de espera agotado.", tls: "No se pudo validar la conexión segura.",
       dns: "No se pudo resolver el servidor.", offline: "El dispositivo no tiene conexión disponible." };
+    const homeReasons = { invalid_token: "El servicio identifica el token como inválido.",
+      insufficient_scope: "El servicio indica que faltan permisos de consumo.",
+      expired_token: "El token recibido indica una fecha de vencimiento anterior a esta consulta.",
+      same_token: "El intercambio volvió a entregar el mismo token rechazado." };
+    const oidcReasons = { empty_response: "El portal respondió sin contenido.", html_response: "El portal respondió con una página HTML.",
+      portal_challenge: "El portal respondió con una página de verificación o bloqueo.", json_without_code: "El portal devolvió JSON sin un código de autorización reconocible.",
+      missing_code: "La respuesta no contiene un código de autorización.", missing_state: "La redirección no devuelve el identificador de esta consulta.",
+      state_mismatch: "El identificador de la respuesta no coincide con esta consulta; no se intercambió su código.", unexpected_callback: "La redirección no corresponde al destino autorizado.",
+      malformed_response: "La respuesta OIDC está incompleta o mal formada.", oauth_error: "El portal devolvió un error de acceso sin un código público reconocido.",
+      oauth_invalid_client: "El portal rechazó el identificador de cliente de acceso.", oauth_invalid_request: "El portal rechazó el formato de la solicitud de acceso.",
+      oauth_access_denied: "El portal denegó el acceso.", oauth_login_required: "El portal solicita iniciar sesión de forma interactiva.",
+      oauth_interaction_required: "El portal solicita una verificación interactiva.", oauth_temporarily_unavailable: "El portal indicó una indisponibilidad temporal.",
+      oauth_server_error: "El portal indicó un error interno." };
     const providerReasons = { invalid_request: "Solicitud de cierre inválida.", invalid_client: "El servicio rechazó el cliente de cierre.",
       access_denied: "El servicio rechazó la revocación.", unauthorized: "Revocación no autorizada.", missing_token: "El servicio no recibió el token.",
       invalid_grant: "El servicio rechazó la concesión de acceso.",
@@ -77,7 +98,7 @@ class TelcelError extends Error {
       invalid_json: "La respuesta JSON no es válida.", html_response: "Se recibió una página HTML.", unrecognized_response: "Respuesta de cierre no reconocida." };
     const safeProviderCode = code === "revocation" ? (Object.prototype.hasOwnProperty.call(providerReasons, providerCode)
       ? providerCode : "unrecognized_response") : "";
-    super(`${stage}: ${descriptions[code] || descriptions.format}${code === "network" && networkReasons[reason] ? ` ${networkReasons[reason]}` : ""}${safeProviderCode ? ` ${providerReasons[safeProviderCode]} [${safeProviderCode}]` : ""}`);
+    super(`${stage}: ${descriptions[code] || descriptions.format}${code === "network" && networkReasons[reason] ? ` ${networkReasons[reason]}` : ""}${code === "http" && status === 401 && stage === "Consumo Home" && homeReasons[reason] ? ` ${homeReasons[reason]}` : ""}${code === "redirect" && oidcReasons[reason] ? ` ${oidcReasons[reason]}${status ? ` (HTTP ${status})` : ""}` : ""}${safeProviderCode ? ` ${providerReasons[safeProviderCode]} [${safeProviderCode}]` : ""}`);
     this.code = code;
     this.stage = stage;
     this.status = status;
@@ -103,6 +124,12 @@ function writeJSON(name, value) {
     throw new TelcelError("storage", "Dispositivo");
   }
 }
+function retryableCleanupError(err) {
+  return err?.code === "network" || (err?.code === "http" && err.status >= 500)
+    // Un JSON desconocido no demuestra cierre ni rechazo de credenciales.
+    // Conservar el token y volver a revocar; no abrir otra sesión por este error.
+    || (err?.code === "revocation" && err.status === 200 && err.providerCode === "unrecognized_json");
+}
 function loadState(now = new Date()) {
   try {
     const s = readJSON(CONFIG.stateFileName);
@@ -110,6 +137,18 @@ function loadState(now = new Date()) {
     if (s.version !== 2 || typeof s.configured !== "boolean" || typeof s.paused !== "boolean"
       || !Number.isFinite(s.nextAllowedAt) || s.nextAllowedAt < 0
       || (s.cleanupPending !== undefined && typeof s.cleanupPending !== "boolean")) throw new Error();
+    // 2.4.6 no distinguía una respuesta JSON válida de un rechazo del portal.
+    // Una recuperación con el lector corregido, sin adelantar los 30 minutos.
+    if (s.configured && s.paused && s.pauseReason === "access" && !s.cleanupPending
+      && s.lastUsageError?.code === "redirect" && s.lastUsageError.stage === "SSO OIDC"
+      && !s.lastUsageError.reason && !s.lastUsageError.status && Number.isFinite(s.lastAttemptAt)
+      && s.oidcResponseVersion !== CONFIG.oidcResponseVersion) {
+      s.paused = false;
+      s.pauseReason = "";
+      s.retryPending = true;
+      s.oidcRecoveryPending = true;
+      s.message = "Se revisará el acceso con el lector OIDC corregido, respetando 30 minutos desde el intento anterior.";
+    }
     // Las versiones anteriores dejaban una pausa permanente si iOS interrumpía
     // la ejecución o si fallaba el cierre. Recuperar solo esos casos conocidos.
     if (s.configured && s.paused && !s.pauseReason && Number.isFinite(s.lastAttemptAt)
@@ -119,11 +158,20 @@ function loadState(now = new Date()) {
       s.retryPending = true;
       s.message = "La consulta anterior quedó pendiente. Se reintentará automáticamente con las credenciales guardadas.";
     }
-    // 2.4.3 clasificaba cualquier JSON con `error` como formato inesperado,
-    // incluso «Session Not Found». Recuperar una vez SOLO esa pausa local;
-    // volver a consultar el servidor antes de borrar tokens o abrir sesión.
+    if (s.configured && s.paused && s.pauseReason === "access" && s.lastUsageError?.code === "http"
+      && s.lastUsageError.stage === "Consumo Home" && s.lastUsageError.status === 401
+      && (!s.cleanupPending || !s.lastCleanupError || retryableCleanupError(s.lastCleanupError))) {
+      s.paused = false;
+      s.pauseReason = "";
+      s.retryPending = true;
+      s.message = "El servicio rechazó el token de consumo. Se reintentará automáticamente con las credenciales guardadas.";
+    }
+    // Recuperar las pausas locales de 2.4.3/2.4.4 por JSON de cierre ambiguo.
+    // Volver a consultar antes de borrar tokens o abrir sesión; mantener pausas
+    // por rechazos explícitos del servidor y por errores de almacenamiento.
     if (s.configured && s.paused && s.cleanupPending && s.pauseReason === "service"
-      && s.lastCleanupError?.code === "format" && s.lastCleanupError.stage === "Cierre SSO"
+      && (s.lastCleanupError?.code === "format" || retryableCleanupError(s.lastCleanupError))
+      && s.lastCleanupError.stage === "Cierre SSO"
       && s.revokeRouteVersion !== CONFIG.revokeRouteVersion) {
       s.paused = false;
       s.pauseReason = "";
@@ -136,7 +184,7 @@ function loadState(now = new Date()) {
         && (s.lastAttemptAt || 0) <= s.lastSuccessAt;
       const anchor = s.cleanupPending ? s.lastCleanupAttemptAt || s.lastAttemptAt
         : afterSuccess ? s.lastSuccessAt : s.lastAttemptAt;
-      if (Number.isFinite(anchor)) s.nextAllowedAt = anchor + (afterSuccess ? refreshInterval() : retryInterval());
+      if (Number.isFinite(anchor)) s.nextAllowedAt = anchor + (afterSuccess ? refreshInterval() : s.oidcRecoveryPending ? cooldownInterval() : retryInterval());
     }
     return s;
   } catch (_) {
@@ -300,6 +348,7 @@ function canRenewExpiredSSO(token, state, now) {
 }
 function canRefreshManually(state, now) {
   if (state.paused) return false;
+  if (state.oidcRecoveryPending && now.getTime() < state.nextAllowedAt) return false;
   if (state.cleanupPending) {
     const lastLogin = state.lastLoginAttemptAt || state.lastSuccessAt || state.lastAttemptAt || 0;
     if (state.revokeRouteVersion !== CONFIG.revokeRouteVersion
@@ -311,13 +360,16 @@ function canRefreshManually(state, now) {
   return now.getTime() >= (state.lastAttemptAt || 0) + retryInterval();
 }
 function errorInfo(err, now) {
+  const summary = safeRevokeSummary(err.revokeSummary);
   return { code: err.code, stage: err.stage, status: err.status || 0,
-    reason: err.reason || "", providerCode: err.providerCode || "", at: now.getTime() };
+    reason: err.reason || "", providerCode: err.providerCode || "", at: now.getTime(),
+    ...(summary ? { revokeSummary: summary } : {}) };
 }
 
 /** HTTP sin reintentos. Los errores solo incluyen etapa y estado, nunca cuerpo o URL. */
 async function requestText(url, method, headers, body, stage, redirect = "follow", timeout = CONFIG.timeoutSeconds) {
   let response;
+  headers = { ...headers, "Cache-Control": "no-cache, no-store", "Pragma": "no-cache" };
   try {
     if (typeof Request !== "undefined" && typeof Request.prototype?.loadString === "function") {
       const req = new Request(url);
@@ -344,7 +396,7 @@ async function requestText(url, method, headers, body, stage, redirect = "follow
       const timer = setTimeout(() => controller.abort(), timeout * 1000);
       try {
         const res = await fetch(url, { method, headers, body: body || undefined,
-          redirect: stage === "SSO WebLogin" ? "manual" : redirect, signal: controller.signal });
+          redirect: stage === "SSO WebLogin" ? "manual" : redirect, cache: "no-store", signal: controller.signal });
         response = { text: await res.text(), status: res.status,
           headers: Object.fromEntries(res.headers.entries()), url: res.url || url, location: "" };
       } finally { clearTimeout(timer); }
@@ -370,7 +422,10 @@ async function requestText(url, method, headers, body, stage, redirect = "follow
     throw new TelcelError("network", stage, 0, reason);
   }
   if (response.status < 200 || response.status >= (redirect === "manual" ? 400 : 300)) {
-    throw new TelcelError("http", stage, response.status);
+    // Nunca copiar error_description, realm u otros valores del encabezado.
+    const reason = stage === "Consumo Home" && response.status === 401
+      ? header(response.headers, "www-authenticate").match(/\berror\s*=\s*"(invalid_token|insufficient_scope|expired_token)"/i)?.[1]?.toLowerCase() || "" : "";
+    throw new TelcelError("http", stage, response.status, reason);
   }
   return response;
 }
@@ -388,6 +443,12 @@ function extractMtlBasic(text) {
   const match = String(text).match(/["']?MTL_AUTHORIZATION_BASIC["']?\s*[:=]\s*["'`]((?:Basic\s+)?[A-Za-z0-9+/=]+)["'`]/i);
   return match ? match[1].replace(/^Basic\s+/i, "") : null;
 }
+function extractOidcClientId(text) {
+  return String(text).match(/\b["']?OIDC_CLIENT_ID["']?\s*[:=]\s*["']([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})["']/i)?.[1] || null;
+}
+function extractPasswordOidcClientId(text) {
+  return String(text).match(/\b["']?OUT_OF_SESSION_OIDC_CLIENT_ID["']?\s*[:=]\s*(?:[\w$]+\(\s*["']OUT_OF_SESSION_OIDC_CLIENT_ID["']\s*,\s*)?["']([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})["']/i)?.[1] || null;
+}
 function resolveAsset(src, page) {
   if (src.startsWith("/")) return src.startsWith("//") ? null : `https://www.mitelcel.com${src}`;
   if (/^https:\/\/www\.mitelcel\.com\//i.test(src)) return src;
@@ -400,41 +461,142 @@ function resolveAsset(src, page) {
   }
   return `https://www.mitelcel.com/${path.join("/")}`;
 }
-async function fetchDynamicMtlBasic(now = new Date()) {
+async function fetchPublicAuthConfig(now = new Date(), deadline = Infinity) {
   try {
     const cached = readJSON(CONFIG.basicCacheFileName);
-    if (cached && typeof cached.value === "string" && /^[A-Za-z0-9+/=]+$/.test(cached.value)
+    if (cached?.version === 3 && typeof cached.value === "string" && /^[A-Za-z0-9+/=]+$/.test(cached.value)
+      && typeof cached.oidcClientId === "string" && extractOidcClientId(`OIDC_CLIENT_ID:"${cached.oidcClientId}"`) === cached.oidcClientId
       && Number.isFinite(cached.savedAt) && now.getTime() >= cached.savedAt
-      && now.getTime() - cached.savedAt < minutes(7 * 24 * 60)) return cached.value;
+      && now.getTime() - cached.savedAt < minutes(24 * 60)) {
+      return { basic: cached.value, oidcClientId: cached.oidcClientId };
+    }
   } catch (_) {}
   // Solo recursos públicos; no envía credenciales ni ejecuta el JavaScript descargado.
-  const startedAt = Date.now();
+  const publicDeadline = Math.min(deadline, Date.now() + 4000);
+  let discoveredBasic = null;
+  let discoveredClientId = null;
   for (const page of ["https://www.mitelcel.com/login", "https://www.mitelcel.com/mitelcel/login"]) {
     try {
       // Los recursos públicos no deben consumir la ventana de ejecución del widget.
-      const remaining = () => Math.min(2, (4000 - (Date.now() - startedAt)) / 1000);
+      const remaining = () => Math.min(2, (publicDeadline - Date.now()) / 1000);
       if (remaining() <= 0) break;
       const html = (await requestText(page, "GET", { "User-Agent": UA }, null, "Configuración pública", "follow", remaining())).text;
-      let basic = extractMtlBasic(html);
+      let basic = discoveredBasic || extractMtlBasic(html);
+      let oidcClientId = discoveredClientId || extractPasswordOidcClientId(html);
+      discoveredBasic = basic;
+      discoveredClientId = oidcClientId;
       const scripts = [...html.matchAll(/<script\b[^>]*\bsrc\s*=\s*["']([^"']+\.js(?:\?[^"']*)?)["']/gi)]
         .map(m => resolveAsset(m[1], page)).filter(Boolean)
         .sort((a, b) => Number(/(?:index|main)[.-]/.test(b)) - Number(/(?:index|main)[.-]/.test(a)));
       for (const script of [...new Set(scripts)].slice(0, 2)) {
-        if (basic || remaining() <= 0) break;
-        basic = extractMtlBasic((await requestText(script, "GET", { "User-Agent": UA }, null, "Configuración pública", "follow", remaining())).text);
+        if ((basic && oidcClientId) || remaining() <= 0) break;
+        const source = (await requestText(script, "GET", { "User-Agent": UA }, null, "Configuración pública", "follow", remaining())).text;
+        basic = basic || extractMtlBasic(source);
+        oidcClientId = oidcClientId || extractPasswordOidcClientId(source);
+        discoveredBasic = basic;
+        discoveredClientId = oidcClientId;
       }
-      if (basic) {
-        try { writeJSON(CONFIG.basicCacheFileName, { value: basic, savedAt: now.getTime() }); } catch (_) {}
-        return basic;
+      if (basic && oidcClientId) {
+        try { writeJSON(CONFIG.basicCacheFileName, { version: 3, value: basic, oidcClientId, savedAt: now.getTime() }); } catch (_) {}
+        return { basic, oidcClientId };
       }
     } catch (_) {}
   }
   // Clave pública de la aplicación web, no es una contraseña de usuario.
-  console.warn("Configuración pública no disponible; usando Basic de respaldo. Esto no valida ni invalida tu contraseña.");
-  return "bXRwc2VydmljZXM6NyQ4N3JmRnN3ZSQyMV8=";
+  console.warn("Configuración pública no disponible; usando la configuración de respaldo. Esto no valida ni invalida tu contraseña.");
+  return { basic: discoveredBasic || PUBLIC_AUTH.basic, oidcClientId: discoveredClientId || PUBLIC_AUTH.oidcClientId };
+}
+async function fetchDynamicMtlBasic(now = new Date(), deadline = Infinity) {
+  return (await fetchPublicAuthConfig(now, deadline)).basic;
 }
 
-async function loginTelcelSSO(phone, password, timeout = () => CONFIG.timeoutSeconds) {
+// El portal admite code en JSON, JSON con location/redirect_uri/redirectUri,
+// cuerpo de consulta y cabeceras. No seguir nunca el callback con credenciales.
+function parseOidcAuthorizationResponse(response, expectedState) {
+  const fail = reason => { throw new TelcelError("redirect", "SSO OIDC", response.status || 0, reason); };
+  const callback = "https://mtl.smapps.mx:1333/sso/callback";
+  const fromAuthorize = /^https:\/\/www\.mitelcel\.com\/oid-authorize-prod\/authorize(?:\?|$)/.test(response.url || "");
+  if (!fromAuthorize && response.url && !response.location) return fail("unexpected_callback");
+  const trustedBody = response.status >= 200 && response.status < 300 && !response.location
+    && fromAuthorize;
+  const candidates = [];
+  const oauthError = value => {
+    const raw = typeof value === "string" ? value : typeof value?.code === "string" ? value.code : "";
+    const code = raw.trim().toLowerCase();
+    fail(["invalid_client", "invalid_request", "access_denied", "login_required", "interaction_required", "temporarily_unavailable", "server_error"].includes(code)
+      ? `oauth_${code}` : "oauth_error");
+  };
+  const decode = value => {
+    try { return decodeURIComponent(value.replace(/\+/g, " ")); }
+    catch (_) { return fail("malformed_response"); }
+  };
+  const query = text => {
+    const result = {};
+    for (const part of text.replace(/^\?/, "").split("&")) {
+      const split = part.indexOf("=");
+      if (split < 0) continue;
+      const key = decode(part.slice(0, split));
+      if (!["code", "state", "error"].includes(key)) continue;
+      if (Object.prototype.hasOwnProperty.call(result, key)) return fail("malformed_response");
+      result[key] = decode(part.slice(split + 1));
+    }
+    if (result.error) oauthError(result.error);
+    return result;
+  };
+  let jsonBody = false;
+  let malformedJSON = false;
+  const body = String(response.text || "").trim();
+  const collect = (value, depth = 0, allowMissingState = trustedBody) => {
+    if (depth > 3) return fail("malformed_response");
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      if (value.error || value.success === false || value.error_description) oauthError(value.error);
+      if (typeof value.code === "string") candidates.push({ code: value.code, state: value.state, requireState: !allowMissingState });
+      for (const field of ["location", "redirect_uri", "redirectUri"]) if (typeof value[field] === "string") collect(value[field], depth + 1, allowMissingState);
+    } else if (typeof value === "string" && value.trim()) {
+      const text = value.trim();
+      if (/^[{\["]/.test(text)) {
+        let parsed;
+        try { parsed = JSON.parse(text); } catch (_) { malformedJSON = true; return; }
+        jsonBody = true;
+        collect(parsed, depth + 1, allowMissingState);
+      } else candidates.push({ location: /^https?%3a/i.test(text) ? decode(text) : text });
+    }
+  };
+  if (fromAuthorize) collect(body);
+  for (const location of [header(response.headers || {}, "x-oidc-redirect-location"), response.location,
+    header(response.headers || {}, "location"), response.url]) if (location) collect(location, 0, false);
+  let problem = "missing_code";
+  const valid = [];
+  for (const candidate of candidates) {
+    let result = candidate;
+    if (candidate.location) {
+      const rawLocation = candidate.location.trim();
+      const location = (/^https?%3a/i.test(rawLocation) ? decode(rawLocation) : rawLocation).split("#", 1)[0];
+      if (location.startsWith(`${callback}?`)) result = { ...query(location.slice(callback.length + 1)), requireState: true };
+      else if (/^\??(?:code|state|error)=/.test(location)) result = { ...query(location), requireState: true };
+      else {
+        if (/^https?:\/\//i.test(location) && !location.startsWith("https://www.mitelcel.com/oid-authorize-prod/authorize?")) problem = "unexpected_callback";
+        continue;
+      }
+    }
+    const code = typeof result.code === "string" ? result.code.trim() : "";
+    // No confundir un código funcional como 200.0 con un grant de autorización.
+    if (!code || code.length > 16384 || /[\s\x00-\x1f\x7f]/.test(code) || /^\d+(?:\.\d+)?$/.test(code)) continue;
+    if (result.state !== undefined && result.state !== expectedState) return fail("state_mismatch");
+    if (result.requireState && result.state === undefined) { problem = "missing_state"; continue; }
+    valid.push(code);
+  }
+  if (valid.length && valid.every(code => code === valid[0])) return valid[0];
+  if (valid.length) return fail("malformed_response");
+  if (problem !== "missing_code") return fail(problem);
+  if (malformedJSON) return fail("malformed_response");
+  if (jsonBody) return fail("json_without_code");
+  if (!body) return fail("empty_response");
+  if (/^\s*(?:<!doctype|<html|<head|<body)/i.test(body)) return fail(/captcha|challenge|volt-adc|cloudflare|access denied|request rejected/i.test(body) ? "portal_challenge" : "html_response");
+  return fail("missing_code");
+}
+
+async function loginTelcelSSO(phone, password, timeout = () => CONFIG.timeoutSeconds, clientId = PUBLIC_AUTH.oidcClientId) {
   if (CONFIG.authMethod === "weblogin") {
     const clean = String(password).replace(/\s+/g, "");
     const pB64 = typeof Data !== "undefined" ? Data.fromString(clean).toBase64String() : Buffer.from(clean, "utf8").toString("base64");
@@ -447,31 +609,99 @@ async function loginTelcelSSO(phone, password, timeout = () => CONFIG.timeoutSec
       "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
       "X-Requested-With": "XMLHttpRequest", "User-Agent": UA
     }, Object.entries(fields).map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&"), "SSO WebLogin", timeout());
-    if (typeof result?.token !== "string" || !result.token) throw new TelcelError("login", "SSO WebLogin");
-    return result.token;
+    if (typeof result?.token !== "string" || !result.token.trim()) throw new TelcelError("login", "SSO WebLogin");
+    return result.token.trim();
   }
   if (CONFIG.authMethod !== "oidc") throw new TelcelError("setup", "Método de acceso");
   const base = "https://www.mitelcel.com/oid-authorize-prod";
-  const clientId = "31f419f6-5446-4e7e-a275-daf60f568698";
   const callback = "https://mtl.smapps.mx:1333/sso/callback";
   const state = typeof UUID !== "undefined" ? UUID.string() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const nonce = typeof UUID !== "undefined" ? UUID.string() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   const res = await requestText(`${base}/authorize?client_id=${clientId}&response_type=code&scope=openid&redirect_uri=${encodeURIComponent(callback)}&acr_values=1&state=${encodeURIComponent(state)}&nonce=${encodeURIComponent(nonce)}`,
     "GET", { "USERNAME": `52${phone}`, "PASSWORD": password, "Accept": "application/json", "Accept-Charset": "UTF-8", "User-Agent": UA },
     null, "SSO OIDC", "manual", timeout());
-  const location = res.location || header(res.headers, "x-oidc-redirect-location") || header(res.headers, "location");
-  // Nunca seguir el callback con las cabeceras USERNAME/PASSWORD ni fabricar un HTTP 401.
-  const code = location.match(/[?&]code=([^&\s"<>]+)/)?.[1];
-  const returnedState = location.match(/[?&]state=([^&\s"<>]+)/)?.[1];
-  if (!location.startsWith(`${callback}?`) || !code || !returnedState || decodeURIComponent(returnedState) !== state) {
-    throw new TelcelError("redirect", "SSO OIDC");
-  }
+  const code = parseOidcAuthorizationResponse(res, state);
   const result = await requestTelcel(`${base}/token`, "POST", {
     "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": UA
-  }, `grant_type=authorization_code&redirect_uri=${encodeURIComponent(callback)}&client_id=${clientId}&code=${encodeURIComponent(decodeURIComponent(code))}`, "SSO OIDC token", timeout());
+  }, `grant_type=authorization_code&redirect_uri=${encodeURIComponent(callback)}&client_id=${clientId}&code=${encodeURIComponent(code)}`, "SSO OIDC token", timeout());
   const token = result?.access_token || result?.token;
-  if (typeof token !== "string" || !token) throw new TelcelError("login", "SSO OIDC token");
-  return token;
+  if (typeof token !== "string" || !token.trim()) throw new TelcelError("login", "SSO OIDC token");
+  return token.trim();
+}
+
+// Solo categorías fijas: ningún código opaco, mensaje, teléfono o token pasa al estado.
+function safeRevokeSummary(value) {
+  if (!value || typeof value !== "object") return null;
+  const allowed = {
+    kind: ["object", "array", "string", "number", "boolean", "null"],
+    error: ["absent", "none", "zero", "http_200", "success", "inactive", "refusal", "other_string", "other_number", "other_boolean", "object", "array"],
+    message: ["absent", "inactive", "revoked", "success", "failure", "other"],
+    status: ["absent", "none", "zero", "http_200", "success", "inactive", "refusal", "other_string", "other_number", "other_boolean", "object", "array"],
+    success: ["absent", "true", "false", "other"],
+    revoked: ["absent", "true", "false", "other"]
+  };
+  const clean = {};
+  for (const key of Object.keys(allowed)) if (allowed[key].includes(value[key])) clean[key] = value[key];
+  const fields = ["error", "error.code", "error.description", "error.message", "error_description", "success", "revoked", "status", "code", "message", "description"];
+  if (Array.isArray(value.fields)) clean.fields = [...new Set(value.fields.filter(field => fields.includes(field)))];
+  return Object.keys(clean).length ? clean : null;
+}
+
+function revokeJSONDetails(body) {
+  const refusals = ["invalid_request", "invalid_client", "invalid_grant", "access_denied", "unauthorized", "missing_token", "unsupported_token_type"];
+  const failures = ["error", "failed", "failure", "denied", "forbidden", "unauthenticated", "not_authorized", "server_error", "temporarily_unavailable"];
+  const inactive = ["invalid_token", "expired_token", "token_expired", "token_revoked", "invalid_access_token", "session_not_found"];
+  const normalized = value => typeof value === "string"
+    ? value.trim().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[\s-]+/g, "_") : "";
+  const failureCode = value => failures.includes(normalized(value)) || (typeof value === "string" || typeof value === "number")
+    && /^[45]\d{2}(?:\.\d+)?$/.test(String(value).trim());
+  const category = value => {
+    if (value === undefined) return "absent";
+    if (value === null || value === false || value === "") return "none";
+    if (value === 0 || (typeof value === "string" && /^0+$/.test(value.trim()))) return "zero";
+    const code = normalized(value);
+    if (["none", "null", "false", "no_error"].includes(code)) return "none";
+    if (refusals.includes(code) || failureCode(value)) return "refusal";
+    if (inactive.includes(code)) return "inactive";
+    if (value === 200 || ["200", "200.0"].includes(code)) return "http_200";
+    if (["ok", "success", "successful"].includes(code)) return "success";
+    return Array.isArray(value) ? "array" : typeof value === "object" ? "object" : `other_${typeof value}`;
+  };
+  const messageCategory = value => {
+    if (typeof value !== "string" || !value.trim()) return "absent";
+    const text = value.trim().replace(/\s+/g, " ").toLowerCase();
+    if (/^session not found[.!]?$/.test(text)) return "inactive";
+    if (/^(?:(?:access )?token|session) (?:(?:was|has been) )?(?:successfully )?(?:revoked|closed|terminated)(?: successfully)?[.!]?$/.test(text)
+      || /^(?:revocation (?:successful|succeeded)|logout successful|successfully logged out|logged out successfully)[.!]?$/.test(text)
+      || /^(?:(?:el|la) )?(?:token|sesión|sesion) (?:(?:ha sido|fue) )?(?:revocad[oa]|cerrad[oa]|finalizad[oa])(?: (?:correctamente|exitosamente|con éxito|con exito))?[.!]?$/.test(text)) return "revoked";
+    if (/^(?:ok|success|successful|éxito|exito|no errors?|sin errores?)[.!]?$/.test(text)) return "success";
+    if (/\b(?:not|no|failed|failure|denied|unauthorized|error|unable|cannot|unsuccessful)\b|n['’]t\b/.test(text)) return "failure";
+    return "other";
+  };
+  const kind = body === null ? "null" : Array.isArray(body) ? "array" : typeof body;
+  if (kind !== "object") return { summary: { kind }, refusal: "", inactive: false, ack: false, failed: true, nonstandard: false };
+  const errorCode = body.error && typeof body.error === "object" && Object.prototype.hasOwnProperty.call(body.error, "code") ? body.error.code : body.error;
+  const codes = [errorCode, body.code, body.status];
+  const refusal = codes.map(normalized).find(code => refusals.includes(code)) || "";
+  const messages = [body.error_description, body.error?.description, body.error?.message, body.message, body.description].map(messageCategory);
+  const errorCategory = category(errorCode);
+  const message = ["failure", "inactive", "revoked", "success", "other"].find(value => messages.includes(value)) || "absent";
+  const codeFailure = codes.some(failureCode);
+  const failed = body.success === false || body.revoked === false || body.error === true || body.status === false || body.code === false
+    || (Array.isArray(body.error) && body.error.length > 0) || messages.includes("failure")
+    || codeFailure;
+  const errorIsBenign = ["absent", "none", "zero", "http_200", "success"].includes(errorCategory);
+  const noErrorEnvelope = ["absent", "none"].includes(errorCategory) && Object.keys(body).every(key => ["error", "error_description"].includes(key))
+    && message === "absent";
+  const ack = !failed && (body.revoked === true || messages.includes("revoked") || (errorIsBenign && (body.success === true
+    || codes.some(value => category(value) === "success") || messages.includes("success") || noErrorEnvelope)));
+  const fields = ["error", "error_description", "success", "revoked", "status", "code", "message", "description"].filter(key => Object.prototype.hasOwnProperty.call(body, key));
+  if (body.error && typeof body.error === "object") for (const key of ["code", "description", "message"])
+    if (Object.prototype.hasOwnProperty.call(body.error, key)) fields.push(`error.${key}`);
+  return { refusal, codeFailure, failed, ack, inactive: codes.some(value => category(value) === "inactive") || messages.includes("inactive"),
+    nonstandard: Boolean(body.error), summary: safeRevokeSummary({ kind, error: errorCategory, message,
+      status: category(body.status ?? body.code), success: body.success === undefined ? "absent" : body.success === true ? "true" : body.success === false ? "false" : "other",
+      revoked: body.revoked === undefined ? "absent" : body.revoked === true ? "true" : body.revoked === false ? "false" : "other", fields }) };
 }
 
 function validateRevokeResponse(response, official = false) {
@@ -479,24 +709,30 @@ function validateRevokeResponse(response, official = false) {
   if (status < 200 || status >= 300) throw new TelcelError("http", "Cierre SSO", status);
   const text = String(response.text || "").trim(); // Incluye BOM UTF-8 de algunos proxies.
   if (!text) return "revoked";
-  const reject = (reason, providerCode) => { throw new TelcelError("revocation", "Cierre SSO", status, reason, providerCode); };
+  let summary = null;
+  const reject = (reason, providerCode) => {
+    const error = new TelcelError("revocation", "Cierre SSO", status, reason, providerCode);
+    if (summary) error.revokeSummary = summary;
+    throw error;
+  };
   const json = /^[\[{]/.test(text) || /(?:application|text)\/json/i.test(header(response.headers || {}, "content-type"));
   if (json) {
     let body;
     try { body = JSON.parse(text); } catch (_) { return reject("json", "invalid_json"); }
     if (body === true || body === null || (typeof body === "string" && /^(?:ok|success)$/i.test(body.trim()))) return "revoked";
+    const details = revokeJSONDetails(body);
+    summary = details.summary;
     if (!body || typeof body !== "object" || Array.isArray(body)) return reject("json", "unrecognized_json");
-    const rawCode = typeof body.error === "string" ? body.error : typeof body.error?.code === "string" ? body.error.code : "";
-    const code = rawCode.trim().replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase().replace(/[\s-]+/g, "_");
-    const refusals = ["invalid_request", "invalid_client", "invalid_grant", "access_denied", "unauthorized", "missing_token", "unsupported_token_type"];
-    const inactive = ["invalid_token", "expired_token", "token_expired", "token_revoked", "invalid_access_token", "session_not_found"].includes(code)
-      || (typeof body.error_description === "string" && /^session\s+not\s+found[.!]?$/i.test(body.error_description.trim()));
     // El proxy oficial responde HTTP 200 + «Session Not Found» si la sesión ya
     // no existe. Es un resultado idempotente de cierre (RFC 7009 §2.2), no un
     // rechazo del acceso. Un error de cliente/solicitud siempre conserva la pausa.
-    if (official && status === 200 && inactive && !refusals.includes(code)) return "already_inactive";
-    if (body.error || body.success === false) return reject("json", refusals.includes(code) ? code : "unrecognized_json");
-    return "revoked";
+    if (details.refusal) return reject("json", details.refusal);
+    if (details.codeFailure) return reject("json", "unrecognized_json");
+    if (official && status === 200 && details.inactive) return "already_inactive";
+    // `error: "Success"` o una frase exacta «Token revoked successfully» no
+    // son rechazos. Exigir confirmación positiva, nunca solo HTTP 200.
+    if (details.ack && (!details.nonstandard || (official && status === 200))) return "revoked";
+    return reject("json", "unrecognized_json");
   }
   if (/text\/html/i.test(header(response.headers || {}, "content-type"))
     || /^\s*(?:<!doctype|<html)/i.test(text)) return reject("html", "html_response");
@@ -568,7 +804,7 @@ async function finishSSO(token, now, attemptId, timeout = CONFIG.revokeTimeoutSe
     if (!failure) state.pendingSSOExpiresAt = null;
     state.lastCleanupAttemptAt = now.getTime();
     if (failure) {
-      state.paused = !(failure.code === "network" || (failure.code === "http" && failure.status >= 500));
+      state.paused = !retryableCleanupError(failure);
       state.pauseReason = state.paused ? "service" : "";
       const fresh = state.lastSuccessAt >= state.lastAttemptAt;
       state.message = `${fresh ? "Consumo actualizado. " : ""}${failure.message} ${state.paused
@@ -593,13 +829,18 @@ async function fetchUsageOnce(creds, now, attemptId, deadline, existingSSO = nul
   let revokeFailed = false;
   try {
     let b2f = sso ? pendingB2F(sso)?.token : null;
-    const basic = b2f ? null : await fetchDynamicMtlBasic(now);
+    const publicAuth = b2f ? null : await fetchPublicAuthConfig(now, deadline);
+    let basic = publicAuth?.basic;
+    const waveSessionId = typeof UUID !== "undefined" ? UUID.string()
+      : "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+        const n = Math.floor(Math.random() * 16); return (c === "x" ? n : (n & 3) | 8).toString(16);
+      });
     if (loadState(now).attemptId !== attemptId) throw new TelcelError("wait", "Protección");
     if (!sso) {
       const loggingIn = loadState(now);
       loggingIn.lastLoginAttemptAt = now.getTime();
       saveState(loggingIn); // Reservar también el login antes de enviar la contraseña.
-      sso = await loginTelcelSSO(normalizePhone(creds.phone), creds.password, timeout);
+      sso = await loginTelcelSSO(normalizePhone(creds.phone), creds.password, timeout, publicAuth.oidcClientId);
     }
     // Una ejecución suspendida puede regresar después de otra consulta. Revocar
     // su token en finally sin continuar ni sobrescribir el intento más reciente.
@@ -613,22 +854,51 @@ async function fetchUsageOnce(creds, now, attemptId, deadline, existingSSO = nul
     active.pendingSSOExpiresAt = tokenExpiresAt(sso);
     active.lastCleanupAttemptAt = now.getTime();
     saveState(active);
-    if (!b2f) {
-      const tokens = await requestTelcel(`https://mi-telcel.smapps.mx/security/1.0.0/v2/token?user=${encodeURIComponent(normalizePhone(creds.phone))}&token=${encodeURIComponent(sso)}`,
-        "GET", { "Authorization": `Basic ${basic}`, "scope": "token:mit|token:b2f", "Accept": "application/json",
-          "Content-Type": "application/json", "App-Version": "0.14", "Code-Version": "38", "Device-Id": "DSK",
-          "tipoRequest": "1", "Os": "WEB", "Os-Version": "13", "X-Channel": "web-browser", "User-Agent": "ktor-client" }, null, "Intercambio B2F", timeout());
-      const list = tokens?.tokenResponse?.tokens;
-      b2f = Array.isArray(list) ? list.find(t => t.id === "token:b2f")?.access_token : null;
-      if (typeof b2f !== "string" || !b2f) throw new TelcelError("token", "Intercambio B2F");
-      if (loadState(now).attemptId !== attemptId) throw new TelcelError("wait", "Protección");
-      try { Keychain.set(CONFIG.pendingB2FKey, JSON.stringify({ sso, token: b2f, phone: normalizePhone(creds.phone) })); }
-      catch (_) { throw new TelcelError("storage", "Keychain B2F"); }
+    // Un solo intento de renovación B2F cuando Home rechaza el token. Reutiliza
+    // el MISMO SSO, no vuelve a enviar la contraseña ni alterna métodos de login.
+    let home;
+    let rejectedB2F = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (!b2f) {
+        timeout();
+        if (!basic) basic = await fetchDynamicMtlBasic(now, deadline);
+        if (loadState(now).attemptId !== attemptId) throw new TelcelError("wait", "Protección");
+        const tokens = await requestTelcel(`https://mi-telcel.smapps.mx/security/1.0.0/v2/token?user=${encodeURIComponent(normalizePhone(creds.phone))}&token=${encodeURIComponent(sso)}`,
+          "GET", { "Authorization": `Basic ${basic}`, "scope": "token:mit|token:b2f", "Accept": "application/json",
+            "Content-Type": "application/json", "App-Version": "0.14", "Code-Version": "38", "Device-Id": "DSK",
+            "tipoRequest": "1", "Os": "WEB", "Os-Version": "13", "X-Channel": "web-browser", "User-Agent": "ktor-client",
+            "Cache-Control": "no-cache, no-store", "Pragma": "no-cache" }, null, "Intercambio B2F", timeout());
+        const list = tokens?.tokenResponse?.tokens;
+        b2f = Array.isArray(list) ? list.find(t => t.id === "token:b2f")?.access_token : null;
+        if (typeof b2f !== "string" || !b2f.trim()) throw new TelcelError("token", "Intercambio B2F");
+        b2f = b2f.trim();
+        if (loadState(now).attemptId !== attemptId) throw new TelcelError("wait", "Protección");
+        try { Keychain.set(CONFIG.pendingB2FKey, JSON.stringify({ sso, token: b2f, phone: normalizePhone(creds.phone) })); }
+        catch (_) { throw new TelcelError("storage", "Keychain B2F"); }
+      }
+      try {
+        home = await requestTelcel(`https://api.journeys.telcel.wavebybemobi.com/api/components/flow/home?externalCode=52${encodeURIComponent(normalizePhone(creds.phone))}`,
+          "GET", { "Authorization": `Bearer ${b2f}`, "Accept": "application/json", "Content-Type": "application/json",
+            "X-Is-iPad": "false", "x-wave-sdk": "WEB", "x-wave-device": "iPhone", "x-wave-device-type": "mobile",
+            "x-wave-os": "iOS-web", "x-wave-os-version": "18.0", "x-wave-mobile-services": "unknown",
+            "x-wave-sdk-type": "web", "x-wave-sdk-version": WAVE_SDK_VERSION,
+            "x-wave-app-version": WAVE_SDK_VERSION, "x-wave-app-version-code": WAVE_SDK_VERSION.replace(/\./g, ""),
+            "X-Wave-Session-Id": waveSessionId, "User-Agent": UA, "Cache-Control": "no-cache, no-store", "Pragma": "no-cache" }, null, "Consumo Home", timeout());
+        break;
+      } catch (err) {
+        if (err.code !== "http" || err.status !== 401) throw err;
+        if (loadState(now).attemptId !== attemptId || pendingSSO() !== sso) throw new TelcelError("wait", "Protección");
+        try { if (Keychain.contains(CONFIG.pendingB2FKey)) Keychain.remove(CONFIG.pendingB2FKey); }
+        catch (_) { throw new TelcelError("storage", "Keychain B2F"); }
+        if (attempt > 0) {
+          const expiry = tokenExpiresAt(b2f);
+          const reason = err.reason || (expiry !== null && expiry <= now.getTime() ? "expired_token" : b2f === rejectedB2F ? "same_token" : "");
+          throw new TelcelError("http", "Consumo Home", 401, reason);
+        }
+        rejectedB2F = b2f;
+        b2f = null;
+      }
     }
-    const home = await requestTelcel(`https://api.journeys.telcel.wavebybemobi.com/api/components/flow/home?externalCode=52${encodeURIComponent(normalizePhone(creds.phone))}`,
-      "GET", { "Authorization": `Bearer ${b2f}`, "Accept": "application/json", "Content-Type": "application/json",
-        "X-Is-iPad": "false", "x-wave-sdk": "WEB", "x-wave-device": "iPhone", "x-wave-device-type": "mobile",
-        "x-wave-os": "iOS-web", "x-wave-os-version": "18.0", "User-Agent": UA, "Cache-Control": "no-cache" }, null, "Consumo Home", timeout());
     try { data = parseTelcelResponse(home, now); }
     catch (_) { throw new TelcelError("parse", "Consumo Home"); }
     // Guardar ANTES del cierre: un timeout o una terminación de iOS no debe
@@ -640,15 +910,6 @@ async function fetchUsageOnce(creds, now, attemptId, deadline, existingSSO = nul
     completed.retryPending = false;
     completed.lastUsageError = null;
     saveState(completed);
-  } catch (err) {
-    // Un B2F vencido no se vuelve a usar. La próxima ejecución podrá obtener
-    // otro con el mismo SSO si el cierre continúa pendiente, sin enviar la contraseña.
-    if (existingSSO && err.stage === "Consumo Home" && err.status === 401
-      && loadState(now).attemptId === attemptId && pendingSSO() === sso) {
-      try { if (Keychain.contains(CONFIG.pendingB2FKey)) Keychain.remove(CONFIG.pendingB2FKey); }
-      catch (_) { throw new TelcelError("storage", "Keychain B2F"); }
-    }
-    throw err;
   } finally {
     if (sso) revokeFailed = Boolean(await finishSSO(sso, now, attemptId, revokeTimeout));
   }
@@ -668,15 +929,17 @@ async function fetchTelcelData(creds, { manual = false, force = false, foregroun
   const renewPending = pending && canRenewExpiredSSO(pending, state, now);
   const migratePending = pending && state.revokeRouteVersion !== CONFIG.revokeRouteVersion;
   const cached = loadCache(now);
-  const cleanupOnly = !creds && !force && pending && sameLine && cached
+  const cleanupOnly = !creds && !force && !state.retryPending && pending && sameLine && cached
     && Number.isFinite(state.lastSuccessAt) && now.getTime() < state.lastSuccessAt + refreshInterval();
   // Si ya corresponde consumo, reutilizar la sesión pendiente. Un servidor de
   // cierre inaccesible no impide consultar Home con el B2F que ya se obtuvo.
-  const reusePending = !creds && pending && sameLine && !cleanupOnly && !renewPending && !migratePending;
+  const reviewCleanup = pending && (state.paused || state.lastCleanupError?.code === "revocation");
+  const reusePending = !creds && pending && sameLine && !cleanupOnly && !renewPending && !migratePending && !reviewCleanup;
   // Reservar el intervalo ANTES de enviar credenciales. Si iOS mata el proceso,
   // el próximo intento respetará el plazo de recuperación, sin un login inmediato.
   const attemptId = typeof UUID !== "undefined" ? UUID.string() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   state = { ...state, paused: false, pauseReason: "", retryPending: !cleanupOnly, revokeRouteVersion: CONFIG.revokeRouteVersion,
+    oidcResponseVersion: CONFIG.oidcResponseVersion, oidcRecoveryPending: false,
     lastAttemptAt: cleanupOnly ? state.lastAttemptAt : now.getTime(), attemptId,
     cleanupPending: Boolean(pending), lastCleanupAttemptAt: pending ? now.getTime() : state.lastCleanupAttemptAt,
     nextAllowedAt: now.getTime() + retryInterval(),
@@ -725,12 +988,14 @@ async function fetchTelcelData(creds, { manual = false, force = false, foregroun
       && ["Intercambio B2F", "Consumo Home"].includes(safe.stage);
     const staleBasic = !reusePending && safe.stage === "Intercambio B2F"
       && ([400, 401].includes(safe.status) || safe.code === "token");
+    const homeUnauthorized = safe.code === "http" && safe.stage === "Consumo Home" && safe.status === 401;
     const transient = safe.code === "network" || (safe.code === "http" && safe.status >= 500)
-      || expiredPending || (staleBasic && state.lastFailure !== "b2f");
+      || (safe.code === "redirect" && ["oauth_temporarily_unavailable", "oauth_server_error"].includes(safe.reason))
+      || homeUnauthorized || expiredPending || (staleBasic && state.lastFailure !== "b2f");
     const closureNeedsReview = state.paused && state.pauseReason === "service";
     const pause = state.paused || (!transient && (safe.stage.startsWith("SSO")
       || [400, 401, 403, 423, 429].includes(safe.status) || ["token", "storage", "setup"].includes(safe.code)));
-    if (!expiredPending && safe.stage === "Intercambio B2F" && ([400, 401, 403].includes(safe.status) || safe.code === "token")) {
+    if (homeUnauthorized || (!expiredPending && safe.stage === "Intercambio B2F" && ([400, 401, 403].includes(safe.status) || safe.code === "token"))) {
       // Un rechazo aquí puede ser configuración pública obsoleta, no contraseña incorrecta.
       try {
         const fm = FileManager.local();
@@ -762,7 +1027,7 @@ function credentialFormHTML() {
 <html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; form-action 'none'; base-uri 'none'">
-<title>Mi Telcel v2.4.4</title>
+<title>Mi Telcel v2.4.8</title>
 <style>
 :root{color-scheme:dark}*{box-sizing:border-box}body{margin:0;background:#111;color:#fff;font:17px -apple-system,system-ui,sans-serif;padding:28px 20px}
 main{max-width:440px;margin:auto}h1{font-size:26px;margin:0 0 12px}p{color:#b8b8c0;line-height:1.45}label{display:block;font-weight:600;margin:24px 0 8px}
@@ -770,7 +1035,7 @@ input{width:100%;padding:15px;border:1px solid #555;border-radius:12px;backgroun
 button{width:100%;margin-top:24px;padding:15px;border:0;border-radius:12px;background:#32d74b;color:#111;font:600 17px -apple-system,system-ui,sans-serif}
 button.secondary{margin-top:10px;background:#242428;color:#fff}#error{color:#ffd60a;min-height:24px}#ready{padding:12px 0}#ready p{color:#fff}
 </style></head><body><main>
-<h1>Configurar Mi Telcel v2.4.4</h1>
+<h1>Configurar Mi Telcel v2.4.8</h1>
 <p>Tu cuenta debe estar desbloqueada y los widgets Telcel anteriores desactivados.</p>
 <form id="form" novalidate autocomplete="off">
 <label for="phone">Número Telcel</label>
@@ -903,7 +1168,7 @@ async function main() {
   const interactive = !shortcut && !config.runsInWidget && !config.runsInActionExtension
     && !config.runsInNotification && config.runsInApp !== false;
   const tapped = interactive && typeof args !== "undefined" && args.queryParameters?.action === "refresh";
-  const requested = interactive || (shortcut && typeof args !== "undefined" && args.shortcutParameter === "refresh");
+  const requested = tapped || (shortcut && typeof args !== "undefined" && args.shortcutParameter === "refresh");
   try {
     let state = loadState();
     if (config.runsInWidget || shortcut) {
@@ -912,9 +1177,19 @@ async function main() {
     }
     const stored = hasStoredCredentials();
     // La misma consulta automática en la pantalla de inicio y al abrir el script.
-    const manualDue = requested && canRefreshManually(state, new Date());
+    const recoverRoute = interactive && state.cleanupPending && state.revokeRouteVersion !== CONFIG.revokeRouteVersion
+      && canRefreshManually(state, new Date());
+    const manualDue = (requested || recoverRoute) && canRefreshManually(state, new Date());
     if (state.configured && stored && !state.paused && (Date.now() >= state.nextAllowedAt || manualDue)) {
-      data = await fetchTelcelData(undefined, { manual: requested, force: requested, foreground: interactive });
+      try {
+        data = await fetchTelcelData(undefined, { manual: requested || recoverRoute, force: requested || recoverRoute, foreground: interactive });
+      } catch (err) {
+        // Play debe conservar el menú de recuperación tras un fallo automático.
+        // El toque directo y Atajos siguen el manejo de error sin interfaz extra.
+        if (!interactive || tapped) throw err;
+        message = err instanceof TelcelError ? err.message : "Dispositivo: no se pudo completar la consulta.";
+        console.warn(message);
+      }
       state = loadState();
     }
     if (interactive && (!state.configured || !stored)) {
@@ -923,13 +1198,13 @@ async function main() {
       // Publicar el resultado y el próximo plazo ANTES de esperar un menú.
       Script.setWidget(createWidget(data || loadCache(), state));
       const alert = new Alert();
-      alert.title = "Mi Telcel v2.4.4";
+      alert.title = "Mi Telcel v2.4.8";
       const wait = Math.max(0, Math.ceil((state.nextAllowedAt - Date.now()) / 60000));
       const hours = refreshInterval() / minutes(60);
       const stamp = at => Number.isFinite(at) && at > 0 ? new Date(at).toLocaleString("es-MX", {
         day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" }) : "sin registro";
       alert.message = `${state.message || `Consumo cada ${hours} horas con tus credenciales guardadas; iOS puede retrasarlo.`}${wait ? state.paused
-        ? ` Podrás reintentar manualmente en ${wait} min.` : ` Próxima tarea automática en ${wait} min.` : ""}\n\nÚltimo consumo: ${stamp(state.lastSuccessAt)}\nEjecución del widget: ${stamp(state.lastWidgetRunAt)}\nEjecución de Atajos: ${stamp(state.lastShortcutRunAt)}`;
+        ? ` Podrás reintentar manualmente en ${wait} min.` : ` Próximo intento solicitado en ${wait} min; iOS decide cuándo ejecutarlo.` : ""}\n\nÚltimo consumo: ${stamp(state.lastSuccessAt)}\nEjecución del widget: ${stamp(state.lastWidgetRunAt)}\nEjecución de Atajos: ${stamp(state.lastShortcutRunAt)}`;
       alert.addAction(data && !data.fromCache ? "Ver gráfica actualizada" : "Ver gráfica guardada");
       const actions = ["view"];
       if (canRefreshManually(state, new Date())) {
@@ -948,12 +1223,28 @@ async function main() {
         alert.addAction("Probar notificación");
         actions.push("notification");
       }
+      if (state.cleanupPending) {
+        alert.addAction("Ver diagnóstico del cierre");
+        actions.push("cleanupDiagnostic");
+      }
       alert.addCancelAction("Cerrar menú");
       const choice = actions[await alert.presentAlert()];
       if (choice === "refresh") data = await fetchTelcelData(undefined, { manual: true, force: true, foreground: true });
-      if (choice === "resume") data = await fetchTelcelData(undefined, { manual: true, foreground: true });
+      if (choice === "resume") data = await fetchTelcelData(undefined, { manual: true, force: true, foreground: true });
       if (choice === "configure") data = await configureCredentials();
       if (choice === "notification") await sendTestUsageNotification();
+      if (choice === "cleanupDiagnostic") {
+        const diagnostic = new Alert();
+        diagnostic.title = "Diagnóstico del cierre SSO";
+        const info = loadState().lastCleanupError;
+        const http = Number.isInteger(info?.status) && info.status >= 100 && info.status <= 599 ? info.status : "sin registro";
+        const format = ["json", "html", "text", "timeout", "tls", "dns", "offline"].includes(info?.reason) ? info.reason : "sin registro";
+        const summary = safeRevokeSummary(info?.revokeSummary);
+        diagnostic.message = `HTTP: ${http}\nTipo: ${format}\nCategorías de la respuesta:\n${summary ? JSON.stringify(summary, null, 2)
+          : "Sin resumen JSON registrado para ese intento."}\n\nEste resumen no incluye teléfonos, contraseñas, tokens ni mensajes de cuenta.`;
+        diagnostic.addAction("Aceptar");
+        await diagnostic.presentAlert();
+      }
     }
   } catch (err) {
     message = err instanceof TelcelError ? err.message : "Dispositivo: no se pudo completar la consulta. Abre Scriptable para revisar el acceso.";
@@ -1217,7 +1508,7 @@ function createWidget(data, state = {}, now = new Date(), message = "") {
   const name = typeof Script !== "undefined" ? Script.name() : "";
   w.url = name ? `scriptable:///run?scriptName=${encodeURIComponent(name)}&action=refresh` : "scriptable://";
   w.refreshAfterDate = new Date(!state.paused && state.nextAllowedAt > now.getTime()
-    ? state.nextAllowedAt : now.getTime() + refreshInterval());
+    ? state.nextAllowedAt : now.getTime() + (!state.paused && (state.retryPending || state.cleanupPending) ? retryInterval() : refreshInterval()));
   if (!data) {
     w.addSpacer();
     const icon = w.addText("⚠️");
@@ -1447,7 +1738,7 @@ if (typeof module !== "undefined") {
     createWidget, loadCache, loadState, saveState, assertCanAttempt,
     validateTelcelCredentials, configureCredentials, readCredentialForm, credentialFormHTML, withFormTimeout, requestText, loginTelcelSSO,
     tokenExpiresAt, canRenewExpiredSSO, canRefreshManually,
-    validateRevokeResponse,
-    extractMtlBasic, resolveAsset, fetchDynamicMtlBasic, usageAlertRisk,
+    validateRevokeResponse, safeRevokeSummary, revokeJSONDetails,
+    extractMtlBasic, extractOidcClientId, extractPasswordOidcClientId, parseOidcAuthorizationResponse, resolveAsset, fetchDynamicMtlBasic, fetchPublicAuthConfig, usageAlertRisk,
     notifyUsageRisk, sendTestUsageNotification };
 }

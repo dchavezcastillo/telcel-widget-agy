@@ -124,6 +124,13 @@ Con un solo `GET` usando `<B2F_TOKEN>`, este endpoint devuelve toda la informaci
   - `x-wave-device-type: mobile` (o `browser`)
   - `x-wave-os: iOS-web` (o `macos-web`)
   - `x-wave-os-version: 18.0`
+  - `x-wave-sdk-type: web`, `x-wave-sdk-version: 1.1.0`
+  - `x-wave-app-version: 1.1.0`, `x-wave-app-version-code: 110`
+  - `x-wave-mobile-services: unknown` para iOS
+  - `X-Wave-Session-Id: <UUID de la ejecución>`
+  - `Cache-Control: no-cache, no-store`, `Pragma: no-cache`
+
+La configuración pública del [portal Mi Telcel](https://www.mitelcel.com/assets/index-B5fRtyQ3.js), revisada el 3-dic-2026 mediante `--public-config`, distingue el cliente general `OIDC_CLIENT_ID=4cabd25c-f600-4d3a-a3dd-c0984422299e` del cliente `OUT_OF_SESSION_OIDC_CLIENT_ID=31f419f6-5446-4e7e-a275-daf60f568698` utilizado por el flujo que envía `USERNAME`/`PASSWORD`. La v2.4.7 descubre este último y lo usa en authorize y token. El portal también lee códigos desde el cuerpo JSON (`code` o `location`/`redirect_uri`/`redirectUri`) y las cabeceras; la v2.4.7 admite esos formatos, preserva la validación de estado y distingue causas seguras de rechazo. La inspección pública no valida una cuenta ni demuestra por sí sola la causa de todos los fallos. Los módulos anteriores conservan su implementación independiente.
 
 #### Mapa de Bloques (`id`) en la Respuesta JSON de `/api/components/flow/home`
 
@@ -185,6 +192,8 @@ idempotente de [RFC 7009 §2.2](https://www.rfc-editor.org/rfc/rfc7009#section-2
 Un HTTP 200 con `invalid_request`, `invalid_client`, `access_denied` u otro rechazo
 no confirma el cierre. Solo se guardan HTTP, tipo de respuesta y códigos de una
 lista permitida; nunca mensajes de cuenta, teléfonos, tokens ni URLs de errores.
+
+Desde 2.4.8, el validador admite confirmaciones positivas explícitas del proxy oficial aunque usen un campo `error` benigno, por ejemplo un estado `Success` o una descripción exacta de revocación. Son formatos admitidos y probados con respuestas simuladas, no una captura autenticada del cierre de esta cuenta. Un HTTP 200 o código numérico aislado, los rechazos conocidos y los resultados negativos/contradictorios conservan la sesión pendiente. Para identificar otro formato, `lastCleanupError.revokeSummary` y Ver diagnóstico del cierre incluyen solo tipos/categorías y nombres de campos de una lista fija; no guardan los valores opacos ni las descripciones originales.
 
 ---
 

@@ -82,7 +82,7 @@ import urllib.parse
 
 report_path, schema_path = sys.argv[1:]
 origin = "https://www.mitelcel.com"
-result = {"mode": "public_config", "pages": [], "assets": [], "auth_references": []}
+result = {"mode": "public_config", "pages": [], "assets": [], "portal_configs": [], "auth_references": []}
 
 def public_get(url, limit):
     parsed = urllib.parse.urlsplit(url)
@@ -109,13 +109,27 @@ for page in [origin + "/login", origin + "/mitelcel/login"]:
             try:
                 source = public_get(asset, 8000000)
                 result["assets"].append({"url": asset, "downloaded": True})
+                client = re.search(r'''\b["']?OIDC_CLIENT_ID["']?\s*[:=]\s*["']([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})["']''', source, flags=re.I)
+                password_client = re.search(r'''\b["']?OUT_OF_SESSION_OIDC_CLIENT_ID["']?\s*[:=]\s*(?:[\w$]+\(\s*["']OUT_OF_SESSION_OIDC_CLIENT_ID["']\s*,\s*)?["']([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})["']''', source, flags=re.I)
+                basic = re.search(r'''["']?MTL_AUTHORIZATION_BASIC["']?\s*[:=]\s*["'`]((?:Basic\s+)?[A-Za-z0-9+/=]+)["'`]''', source, flags=re.I)
+                if client or password_client or basic:
+                    result["portal_configs"].append({"asset": asset, "oidc_client_id": client[1] if client else None,
+                        "password_oidc_client_id": password_client[1] if password_client else None,
+                        "basic_literal_present": bool(basic)})
                 positions = set()
-                for needle in [r"SSO_USERINFO_URL", r"SMAPPS_BASE_ORIGIN", r"revokeUrl", r"/revoke", r"token_type", r"end_session_endpoint", r"function Et\("]:
+                for needle in [r"SSO_USERINFO_URL", r"SMAPPS_BASE_ORIGIN", r"revokeUrl", r"/revoke", r"token_type", r"end_session_endpoint", r"function Et\(",
+                    r"OIDC_CLIENT_ID", r"OUT_OF_SESSION_OIDC_CLIENT_ID", r"B2F_API_BASE_URL", r"api\.journeys", r"x-wave-sdk", r"token:b2f",
+                    r"authorizeUrl", r"x-oidc-redirect-location", r"USERNAME", r"PASSWORD", r"/sso-test",
+                    r'"createApiClient"', r'"getAuthorizationHeaders"', r'"getWaveSdkHeaders"', r'"getWaveDeviceHeaders"', r'"getSessionIdHeaders"']:
                     for match in list(re.finditer(needle, source, flags=re.I))[:12]:
-                        if any(abs(match.start() - p) < 250 for p in positions):
+                        semantic = needle.startswith('"')
+                        if not semantic and any(abs(match.start() - p) < 250 for p in positions):
                             continue
                         positions.add(match.start())
-                        context = source[max(0, match.start() - 180):match.end() + (1400 if needle == r"function Et\(" else 360)]
+                        auth_flow = needle in [r"authorizeUrl", r"x-oidc-redirect-location", r"USERNAME", r"PASSWORD", r"/sso-test"]
+                        before = 1200 if semantic or auth_flow else 180
+                        after = 2000 if auth_flow else 1400 if needle == r"function Et\(" else 360
+                        context = source[max(0, match.start() - before):match.end() + after]
                         # No respuestas de cuentas: solo fragmentos del bundle público.
                         context = re.sub(r'[A-Za-z0-9_+/=-]{160,}', '[long_public_literal_omitted]', context)
                         result["auth_references"].append({"asset": asset, "context": context})
@@ -126,7 +140,9 @@ for page in [origin + "/login", origin + "/mitelcel/login"]:
 
 with open(schema_path, "w") as output:
     json.dump(result, output, ensure_ascii=False, indent=2)
-lines = ["=== Rutas de cierre en el código público de Mi Telcel ===", "Sin autenticación, .env, cookies ni tokens de usuario."]
+lines = ["=== Configuración de acceso, Wave y cierre en el código público de Mi Telcel ===", "Sin autenticación, .env, cookies ni tokens de usuario."]
+for config in result["portal_configs"]:
+    lines.append("Configuración pública: " + json.dumps(config, ensure_ascii=False))
 for reference in result["auth_references"]:
     lines.extend([reference["asset"], reference["context"]])
 if not result["auth_references"]:
@@ -155,6 +171,15 @@ if [ -z "$MTL_BASIC" ]; then
     echo "❌ Error: No se pudo extraer MTL_AUTHORIZATION_BASIC del JS."
     exit 1
 fi
+OIDC_CLIENT_ID="$(printf '%s' "$JS_CONTENT" | python3 -c '
+import re, sys
+key = "OUT_OF_SESSION_OIDC_CLIENT_ID"
+q = chr(34) + chr(39)
+pattern = rf"\b[{q}]?{key}[{q}]?\s*[:=]\s*(?:[\w$]+\(\s*[{q}]{key}[{q}]\s*,\s*)?[{q}]([a-f0-9]{{8}}-[a-f0-9]{{4}}-[a-f0-9]{{4}}-[a-f0-9]{{4}}-[a-f0-9]{{12}})[{q}]"
+match = re.search(pattern, sys.stdin.read(), flags=re.I)
+print(match[1] if match else "")
+')"
+OIDC_CLIENT_ID="${OIDC_CLIENT_ID:-31f419f6-5446-4e7e-a275-daf60f568698}"
 
 SSO_TOKEN=""
 MTL_TOKEN=""
@@ -244,11 +269,9 @@ HTTP_LOGIN=$(curl -s -L -o "$ARTIFACTS_DIR/login_output.json" -w "%{http_code}" 
 echo "SSO Login HTTP Status: $HTTP_LOGIN" | tee -a "$REPORT_FILE"
 
 SSO_TOKEN=$(jq -r '.token // empty' "$ARTIFACTS_DIR/login_output.json" 2>/dev/null || true)
-LOGIN_ERR=$(jq -r '.error.description // .error // empty' "$ARTIFACTS_DIR/login_output.json" 2>/dev/null || true)
 
 if [[ -z "$SSO_TOKEN" || "$SSO_TOKEN" == "null" ]]; then
   echo "⚠️ WebLogin 8443 sin token (F5 Bot Defense), autenticando vía OIDC (/oid-authorize-prod)..." | tee -a "$REPORT_FILE"
-  OIDC_CLIENT_ID="31f419f6-5446-4e7e-a275-daf60f568698"
   OIDC_REDIRECT_URI="https://mtl.smapps.mx:1333/sso/callback"
   AUTH_RESP=$(curl -s -i -G "https://www.mitelcel.com/oid-authorize-prod/authorize" \
     -H "USERNAME: 52$TELCEL_PHONE" \
@@ -262,7 +285,64 @@ if [[ -z "$SSO_TOKEN" || "$SSO_TOKEN" == "null" ]]; then
     --data-urlencode "acr_values=1" \
     --data-urlencode "state=M1T3c3L" \
     --data-urlencode "nonce=MiTelcel7007" || true)
-  AUTH_CODE=$(printf '%s' "$AUTH_RESP" | sed -nE 's/.*(^|[?&])code=([^&[:space:]"]+).*/\2/p' | head -n 1)
+  AUTH_CODE=$(printf '%s' "$AUTH_RESP" | python3 -c '
+import json, re, sys, urllib.parse
+raw = sys.stdin.read().replace("\r\n", "\n")
+headers, body, status = {}, raw, 0
+for _ in range(3):
+    if not body.startswith("HTTP/"):
+        break
+    head, _, body = body.partition("\n\n")
+    first = head.splitlines()[0].split()
+    status = int(first[1]) if len(first) > 1 and first[1].isdigit() else 0
+    headers = {k.lower(): v.strip() for line in head.splitlines()[1:] if ":" in line for k, v in [line.split(":", 1)]}
+if not 200 <= status < 400:
+    sys.exit(0)
+valid = []
+def collect(value, depth=0):
+    if depth > 3:
+        sys.exit(0)
+    if isinstance(value, dict):
+        if value.get("error") or value.get("error_description") or value.get("success") is False:
+            sys.exit(0)
+        code = value.get("code")
+        state = value.get("state")
+        if isinstance(code, str) and code.strip() and len(code.strip()) <= 16384 and not re.search(r"[\s\x00-\x1f\x7f]", code.strip()) and not re.fullmatch(r"\d+(?:\.\d+)?", code.strip()):
+            if state is not None and state != "M1T3c3L":
+                sys.exit(0)
+            if state is not None or 200 <= status < 300:
+                valid.append(code.strip())
+        for key in ("location", "redirect_uri", "redirectUri"):
+            if isinstance(value.get(key), str):
+                collect(value[key], depth + 1)
+    elif isinstance(value, str) and value.strip():
+        text = value.strip()
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, (dict, str)):
+            collect(parsed, depth + 1)
+            return
+        if text.lower().startswith("https%3a"):
+            text = urllib.parse.unquote(text)
+        target = urllib.parse.urlsplit(text)
+        if (target.scheme, target.netloc, target.path) != ("https", "mtl.smapps.mx:1333", "/sso/callback"):
+            return
+        fields = urllib.parse.parse_qs(target.query, keep_blank_values=True)
+        if fields.get("error") or len(fields.get("state", [])) != 1 or fields["state"][0] != "M1T3c3L":
+            sys.exit(0)
+        if len(fields.get("code", [])) == 1 and fields["code"][0]:
+            valid.append(fields["code"][0])
+try:
+    collect(body)
+    for key in ("x-oidc-redirect-location", "location"):
+        collect(headers.get(key, ""))
+except (ValueError, TypeError):
+    sys.exit(0)
+if valid and all(value == valid[0] for value in valid):
+    print(valid[0])
+')
   if [[ -n "$AUTH_CODE" ]]; then
     HTTP_LOGIN=$(curl -s -o "$ARTIFACTS_DIR/login_output.json" -w "%{http_code}" \
       -X POST "https://www.mitelcel.com/oid-authorize-prod/token" \
@@ -273,14 +353,13 @@ if [[ -z "$SSO_TOKEN" || "$SSO_TOKEN" == "null" ]]; then
       --data-urlencode "client_id=$OIDC_CLIENT_ID" \
       --data-urlencode "code=$AUTH_CODE")
     SSO_TOKEN=$(jq -r '.access_token // .token // empty' "$ARTIFACTS_DIR/login_output.json" 2>/dev/null || true)
-    LOGIN_ERR=$(jq -r '.error_description // .error // empty' "$ARTIFACTS_DIR/login_output.json" 2>/dev/null || true)
   fi
 fi
 
 if [[ -n "$SSO_TOKEN" && "$SSO_TOKEN" != "null" ]]; then
   echo "✅ Token SSO capturado correctamente." | tee -a "$REPORT_FILE"
 else
-  echo "❌ No se obtuvo Token SSO (Detalle: ${LOGIN_ERR:-sin detalle})." | tee -a "$REPORT_FILE"
+  echo "❌ No se obtuvo Token SSO. No se registra el mensaje de cuenta del proveedor." | tee -a "$REPORT_FILE"
   exit 1
 fi
 
@@ -297,6 +376,8 @@ MTL_HEADERS=(
   -H "Os-Version: 13"
   -H "X-Channel: web-browser"
   -H "User-Agent: ktor-client"
+  -H "Cache-Control: no-cache, no-store"
+  -H "Pragma: no-cache"
 )
 
 echo "2. Intercambiando token en /security/1.0.0/v2/token ..."
@@ -339,6 +420,7 @@ if [[ "$PROFILE" == "MASIVO" ]]; then
   BILLING_URL="https://mi-telcel.smapps.mx/users/1.0.0/miPlan?user=${TELCEL_PHONE}&profile=${PROFILE}&region=${REGION}"
 fi
 MTL_AUTH_HEADERS=("${MTL_HEADERS[@]}" -H "Token: $MTL_TOKEN" -H "user: $TELCEL_PHONE" -H "profile: $PROFILE" -H "region: $REGION")
+WAVE_SESSION_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
 
 curl -s -o "$ARTIFACTS_DIR/home_flow_raw.json" -w "%{http_code}" \
   -X GET "https://api.journeys.telcel.wavebybemobi.com/api/components/flow/home?externalCode=52${TELCEL_PHONE}" \
@@ -347,10 +429,18 @@ curl -s -o "$ARTIFACTS_DIR/home_flow_raw.json" -w "%{http_code}" \
   -H "Content-Type: application/json" \
   -H "X-Is-iPad: false" \
   -H "x-wave-sdk: WEB" \
-  -H "x-wave-device: Desktop" \
-  -H "x-wave-device-type: browser" \
-  -H "x-wave-os: macos-web" \
-  -H "x-wave-os-version: 10.15.7" \
+  -H "x-wave-device: iPhone" \
+  -H "x-wave-device-type: mobile" \
+  -H "x-wave-os: iOS-web" \
+  -H "x-wave-os-version: 18.0" \
+  -H "x-wave-mobile-services: unknown" \
+  -H "x-wave-sdk-type: web" \
+  -H "x-wave-sdk-version: 1.1.0" \
+  -H "x-wave-app-version: 1.1.0" \
+  -H "x-wave-app-version-code: 110" \
+  -H "X-Wave-Session-Id: $WAVE_SESSION_ID" \
+  -H "Cache-Control: no-cache, no-store" \
+  -H "Pragma: no-cache" \
   -H "User-Agent: $UA" > "$ARTIFACTS_DIR/.status_home" &
 
 curl -s -o "$ARTIFACTS_DIR/postpago_raw.json" -w "%{http_code}" \
